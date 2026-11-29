@@ -1,4 +1,4 @@
-{ pkgs, lib, ... }:
+{ config, pkgs, lib, ... }:
 
 let
 
@@ -39,11 +39,111 @@ let
 
       stdenv.cc.cc.lib
 
+      curl
+      cacert
+      gnutar
+      gzip
       git
       git-lfs
     ];
 
     runScript = "bash";
+  };
+
+  unity-cli-wrapper = pkgs.writeShellApplication {
+    name = "unity";
+    runtimeInputs = [
+      pkgs.curl
+      pkgs.bash
+      pkgs.coreutils
+      pkgs.gnutar
+      pkgs.gzip
+    ];
+    bashOptions = [ "nounset" "pipefail" ];
+    text = ''
+      UNITY_BIN="$HOME/.local/bin/unity"
+      if [ ! -x "$UNITY_BIN" ]; then
+        echo "Installing official Unity CLI to $UNITY_BIN..." >&2
+        mkdir -p "$HOME/.local/bin"
+        curl -fsSL https://unity.com/install.sh | UNITY_CLI_SKIP_SETUP=1 bash >&2
+      fi
+      exec "$UNITY_BIN" "$@"
+    '';
+  };
+
+  unity-new-project = pkgs.writeShellApplication {
+    name = "unity-new-project";
+    runtimeInputs = [
+      unity-cli-wrapper
+      pkgs.coreutils
+      pkgs.gnugrep
+    ];
+    bashOptions = [ "nounset" "pipefail" ];
+    text = ''
+      if [ "$#" -lt 1 ] || [ "''${1:-}" = "-h" ] || [ "''${1:-}" = "--help" ]; then
+        echo "Usage: unity-new-project <ProjectName> [ParentDir]"
+        echo "Default ParentDir: $HOME/Projects/Games"
+        exit 0
+      fi
+
+      NAME="$1"
+      PARENT_DIR="''${2:-$HOME/Projects/Games}"
+      PROJECT_DIR="$PARENT_DIR/$NAME"
+
+      if [ -e "$PROJECT_DIR" ]; then
+        echo "Error: $PROJECT_DIR already exists." >&2
+        exit 1
+      fi
+
+      mkdir -p "$PARENT_DIR"
+
+      unity --version
+
+      if ! unity auth status >/dev/null 2>&1; then
+        echo "Signing in to Unity..."
+        unity auth login
+      fi
+
+      echo "Configuring Claude Code Unity plugin & skills..."
+      unity setup claude || true
+      unity skill install claude-code || unity skill sync claude-code || true
+
+      echo "Creating Unity project '$NAME' in $PARENT_DIR..."
+      cd "$PARENT_DIR"
+      unity projects create "$NAME" --no-cloud
+
+      if [ -d "$PROJECT_DIR" ]; then
+        if [ ! -f "$PROJECT_DIR/Packages/manifest.json" ] || ! grep -q '"com.unity.pipeline"' "$PROJECT_DIR/Packages/manifest.json"; then
+          unity pipeline install --project-path "$PROJECT_DIR" || true
+        fi
+        unity skill sync claude-code || true
+
+        if [ ! -f "$PROJECT_DIR/CLAUDE.md" ]; then
+          cat > "$PROJECT_DIR/CLAUDE.md" <<'EOF'
+# Unity Project Guide
+
+## Unity Editor Control
+Use the official `unity` CLI (`com.unity.pipeline`) via Bash instead of any legacy `com.unity.ai.assistant` MCP server.
+
+- Check Editor connection: `unity status`
+- Discover Editor commands: `unity command`
+- Run live C# without full recompile: `unity command script eval --code "..."`
+- Enter/stop Play Mode: `unity command editor.playmode start` / `stop`
+- Run tests: `unity test`
+- Open project with NVIDIA offload (when launching Editor directly): `nvidia-offload unity open . --accept-upgrades --until-ready`
+
+If `unity status` reports Safe Mode or times out, fix C# compile errors first (Pipeline does not load in Safe Mode).
+EOF
+        fi
+
+        echo ""
+        echo "Project ready: $PROJECT_DIR"
+        echo "Next steps:"
+        echo "  cd \"$PROJECT_DIR\""
+        echo "  nvidia-offload unity open . --until-ready"
+        echo "  claude"
+      fi
+    '';
   };
 
 
@@ -85,6 +185,8 @@ in
   home.packages = with pkgs;[
     my-unityhub
     unity-fhs
+    unity-cli-wrapper
+    unity-new-project
     my-dotnet
     mono
     netcoredbg
@@ -95,6 +197,10 @@ in
 
     unity-neovim-wrapper
     steam-test-run
+  ];
+
+  home.sessionPath = [
+    "${config.home.homeDirectory}/.local/bin"
   ];
 
   home.sessionVariables = {

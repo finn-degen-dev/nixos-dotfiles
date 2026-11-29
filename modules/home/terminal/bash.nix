@@ -7,7 +7,7 @@
       nrs = "sudo nixos-rebuild switch --flake ~/nixos-dotfiles#${meta.hostname}";
       n = "nvim";
       python = "python3";
-      unity = "nvidia-offload unityhub";
+      unityhub = "nvidia-offload unityhub";
       sops-edit = "nix shell nixpkgs#sops -c sops ~/nixos-dotfiles/secrets/secrets.yaml";
 
       update = "bash ~/nixos-dotfiles/config/vicinae/scripts/system-update.sh";

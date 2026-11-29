@@ -95,15 +95,3 @@ Alle Komponenten – Hyprland, Waybar, ReGreet, Kitty, Alacritty, Neovim (Catppu
 │   ├── nixos/                 # core, security, gpu, desktop, audio, flatpak, ios, icloud
 │   └── home/                  # desktop, terminal, sops, apps (comms, karaoke, unity, etc.)
 └── config/                    # hypr, nvim, vicinae, waybar (out-of-store verlinkt)
-```
-
-| Alias | Befehl |
-| :--- | :--- |
-| `nrs` | `sudo nixos-rebuild switch --flake ~/nixos-dotfiles#nixos-btw` |
-| `update` | Flake-Update + bedingter GitHub/Cachix-Offload + Switch + 7-Tage-GC |
-| `update-local` | Komplett lokales Flake-Update, Rebuild und Store-Optimierung |
-| `sops-edit` | `secrets/secrets.yaml` mit `sops` bearbeiten |
-| `unity` | `unityhub` über `nvidia-offload` starten |
-| `pack` | Repository mit `repomix` bündeln |
-
-</details>

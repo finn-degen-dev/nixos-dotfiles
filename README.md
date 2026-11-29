@@ -39,7 +39,7 @@ All components—Hyprland, Waybar, ReGreet, Kitty, Alacritty, Neovim, LibreWolf 
   <tr>
     <td width="50%">
       <img src="assets/launcher.png" alt="Vicinae and Custom Menus" />
-      <p align="center"><b>Launcher & System Menus</b> — Vicinae scripts for power profiles, multi-monitor layouts, OCR, and QR scanning</p>
+      <p align="center"><b>Launcher & System Menus</b> — Vicinae scripts for power profiles, Multi-monitor layouts, OCR, and QR scanning</p>
     </td>
     <td width="50%">
       <!-- Optional 4th screenshot (e.g. LibreWolf minimal CSS or Waybar Bluetooth/USB menu) -->
@@ -96,16 +96,3 @@ All components—Hyprland, Waybar, ReGreet, Kitty, Alacritty, Neovim, LibreWolf 
 │   ├── nixos/                 # core, security, gpu, desktop, audio, flatpak, ios, icloud
 │   └── home/                  # desktop, terminal, sops, apps (comms, karaoke, unity, etc.)
 └── config/                    # hypr, nvim, vicinae, waybar (out-of-store symlinked)
-```
-
-| Alias | Command |
-| :--- | :--- |
-| `nrs` | `sudo nixos-rebuild switch --flake ~/nixos-dotfiles#nixos-btw` |
-| `update` | Flake update + conditional GitHub/Cachix offload + switch + 7d GC |
-| `update-local` | Full local flake update, rebuild, and store optimization |
-| `sops-edit` | Edit `secrets/secrets.yaml` via `sops` |
-| `unity` | Launch `unityhub` via `nvidia-offload` |
-| `pack` | Bundle repo via `repomix` |
-
-</details>
-
