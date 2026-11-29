@@ -7,7 +7,7 @@ let
   unity-fhs = pkgs.buildFHSEnv {
     name = "unity-fhs";
 
-    targetPkgs = pkgs: with pkgs; [
+    targetPkgs = pkgs: (with pkgs; [
       gtk3
       glib
       atk
@@ -16,12 +16,46 @@ let
       harfbuzz
       gdk-pixbuf
       fontconfig
+      freetype
       libGL
       libGLU
+      libglvnd
+      mesa
+      libdrm
+      vulkan-loader
+      wayland
+      libxkbcommon
       zlib
       libxml2
       icu
       openssl
+      ncurses
+      expat
+      dbus
+      cups
+      nss
+      nspr
+      krb5
+      at-spi2-core
+      libnotify
+      libuuid
+      libsecret
+      libva
+      libpulseaudio
+      alsa-lib
+      udev
+      cpio
+      curl
+      cacert
+      gnutar
+      gzip
+      clang
+      git
+      git-lfs
+      xdg-utils
+      gsettings-desktop-schemas
+      hicolor-icon-theme
+      lsb-release
 
       libx11
       libxcursor
@@ -33,19 +67,23 @@ let
       libxcb
       libxinerama
       libxxf86vm
-
-      udev
-      alsa-lib
+      libxcomposite
+      libxdamage
+      libxtst
+      libxscrnsaver
+      libxshmfence
 
       stdenv.cc.cc.lib
+    ])
+    ++ lib.optional (pkgs ? libxml2_13) pkgs.libxml2_13
+    ++ lib.optional (pkgs ? lttng-ust_2_12) pkgs.lttng-ust_2_12
+    ++ lib.optional (pkgs ? libgbm) pkgs.libgbm
+    ++ lib.optional (pkgs ? libice) pkgs.libice
+    ++ lib.optional (pkgs ? libsm) pkgs.libsm;
 
-      curl
-      cacert
-      gnutar
-      gzip
-      git
-      git-lfs
-    ];
+    profile = ''
+      export LD_LIBRARY_PATH="/run/opengl-driver/lib:/run/opengl-driver-32/lib:/usr/lib64:/usr/lib:''${LD_LIBRARY_PATH:-}"
+    '';
 
     runScript = "bash";
   };
@@ -67,7 +105,8 @@ let
         mkdir -p "$HOME/.local/bin"
         curl -fsSL https://unity.com/install.sh | UNITY_CLI_SKIP_SETUP=1 bash >&2
       fi
-      exec "$UNITY_BIN" "$@"
+      # shellcheck disable=SC2016
+      exec ${unity-fhs}/bin/unity-fhs -c 'exec "$HOME/.local/bin/unity" "$@"' unity "$@"
     '';
   };
 
@@ -115,20 +154,21 @@ let
       echo "Configuring Claude Code Unity plugin & skills..."
       if command -v claude >/dev/null 2>&1; then
         unity setup claude || true
+        unity skill refresh || true
       else
         echo "Note: 'claude' is not on PATH yet. Run 'claude-free' once, then run 'unity setup claude' (or use /plugin inside Claude)."
+        unity skill install claude-code || true
       fi
-      unity skill install claude-code || unity skill sync claude-code || true
 
       echo "Creating Unity project '$NAME' in $PARENT_DIR..."
       cd "$PARENT_DIR" || exit 1
-      unity projects create "$NAME" --path "$PARENT_DIR" --no-cloud
+      unity projects create "$NAME" --output-dir "$PARENT_DIR" --no-cloud
 
       if [ -d "$PROJECT_DIR" ]; then
         if [ ! -f "$PROJECT_DIR/Packages/manifest.json" ] || ! grep -q '"com.unity.pipeline"' "$PROJECT_DIR/Packages/manifest.json"; then
           unity pipeline install --project-path "$PROJECT_DIR" || true
         fi
-        unity skill sync claude-code || true
+        unity skill refresh || true
 
         if [ ! -f "$PROJECT_DIR/CLAUDE.md" ]; then
           cat > "$PROJECT_DIR/CLAUDE.md" <<'EOF'
