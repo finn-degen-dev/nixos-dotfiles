@@ -97,7 +97,15 @@ let
 
       mkdir -p "$PARENT_DIR"
 
+      if [ -d "$HOME/.local/share/free-claude-code/.npm-global/bin" ]; then
+        export PATH="$HOME/.local/share/free-claude-code/.npm-global/bin:$PATH"
+      fi
+
       unity --version
+      if unity --version 2>/dev/null | grep -qi "beta"; then
+        echo "Updating Unity CLI from beta to latest release..."
+        unity self-update || true
+      fi
 
       if ! unity auth status >/dev/null 2>&1; then
         echo "Signing in to Unity..."
@@ -105,12 +113,16 @@ let
       fi
 
       echo "Configuring Claude Code Unity plugin & skills..."
-      unity setup claude || true
+      if command -v claude >/dev/null 2>&1; then
+        unity setup claude || true
+      else
+        echo "Note: 'claude' is not on PATH yet. Run 'claude-free' once, then run 'unity setup claude' (or use /plugin inside Claude)."
+      fi
       unity skill install claude-code || unity skill sync claude-code || true
 
       echo "Creating Unity project '$NAME' in $PARENT_DIR..."
-      cd "$PARENT_DIR"
-      unity projects create "$NAME" --no-cloud
+      cd "$PARENT_DIR" || exit 1
+      unity projects create "$NAME" --path "$PARENT_DIR" --no-cloud
 
       if [ -d "$PROJECT_DIR" ]; then
         if [ ! -f "$PROJECT_DIR/Packages/manifest.json" ] || ! grep -q '"com.unity.pipeline"' "$PROJECT_DIR/Packages/manifest.json"; then
@@ -141,7 +153,7 @@ EOF
         echo "Next steps:"
         echo "  cd \"$PROJECT_DIR\""
         echo "  nvidia-offload unity open . --until-ready"
-        echo "  claude"
+        echo "  claude-free"
       fi
     '';
   };

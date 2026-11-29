@@ -116,6 +116,10 @@ in
     pkgs.procps
   ];
 
+  home.sessionPath = [
+    "${config.home.homeDirectory}/.local/share/free-claude-code/.npm-global/bin"
+  ];
+
   sops.secrets."fcc_env" = {
     path = "${config.home.homeDirectory}/.fcc/.env";
   };
