@@ -75,6 +75,9 @@ let
       "youtube.com/create_channel"
       "youtube.com/signin"
       "youtube.com/Logout"
+      "youtube.com/verify"
+      "youtube.com/verify_phone_number"
+      "youtube.com/features"
     ];
     IncognitoModeAvailability = 1;
     BrowserGuestModeEnabled = false;
