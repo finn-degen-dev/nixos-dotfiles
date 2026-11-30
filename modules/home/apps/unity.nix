@@ -81,8 +81,21 @@ let
     ++ lib.optional (pkgs ? libice) pkgs.libice
     ++ lib.optional (pkgs ? libsm) pkgs.libsm;
 
+    extraPreBwrapCmds = ''
+      UNITY_TMP="''${XDG_CACHE_HOME:-$HOME/.cache}/unity-tmp"
+      mkdir -p "$UNITY_TMP"
+      chmod 700 "$UNITY_TMP"
+    '';
+
+    extraBwrapArgs = [
+      ''--bind "$UNITY_TMP" /unity-tmp''
+    ];
+
     profile = ''
       export LD_LIBRARY_PATH="/run/opengl-driver/lib:/run/opengl-driver-32/lib:/usr/lib64:/usr/lib:''${LD_LIBRARY_PATH:-}"
+      export TMPDIR="/unity-tmp"
+      export TEMP="/unity-tmp"
+      export TMP="/unity-tmp"
     '';
 
     runScript = "bash";
@@ -99,14 +112,22 @@ let
     ];
     bashOptions = [ "nounset" "pipefail" ];
     text = ''
-      UNITY_BIN="$HOME/.local/bin/unity"
+      RAW_DIR="$HOME/.local/share/unity-cli"
+      UNITY_BIN="$RAW_DIR/unity"
+      if [ -f "$HOME/.local/bin/unity" ] && [ ! -L "$HOME/.local/bin/unity" ]; then
+        mkdir -p "$RAW_DIR"
+        mv -f "$HOME/.local/bin/unity" "$UNITY_BIN"
+      fi
       if [ ! -x "$UNITY_BIN" ]; then
         echo "Installing official Unity CLI to $UNITY_BIN..." >&2
-        mkdir -p "$HOME/.local/bin"
+        mkdir -p "$HOME/.local/bin" "$RAW_DIR"
         curl -fsSL https://unity.com/install.sh | UNITY_CLI_SKIP_SETUP=1 bash >&2
+        if [ -f "$HOME/.local/bin/unity" ]; then
+          mv -f "$HOME/.local/bin/unity" "$UNITY_BIN"
+        fi
       fi
       # shellcheck disable=SC2016
-      exec ${unity-fhs}/bin/unity-fhs -c 'exec "$HOME/.local/bin/unity" "$@"' unity "$@"
+      exec ${unity-fhs}/bin/unity-fhs -c 'export TMPDIR="/unity-tmp" TEMP="/unity-tmp" TMP="/unity-tmp"; exec "$HOME/.local/share/unity-cli/unity" "$@"' unity "$@"
     '';
   };
 
@@ -154,10 +175,9 @@ let
       echo "Configuring Claude Code Unity plugin & skills..."
       if command -v claude >/dev/null 2>&1; then
         unity setup claude || true
-        unity skill refresh || true
       else
         echo "Note: 'claude' is not on PATH yet. Run 'claude-free' once, then run 'unity setup claude' (or use /plugin inside Claude)."
-        unity skill install claude-code || true
+        unity skill install claude-code --skill unity-cli || true
       fi
 
       echo "Creating Unity project '$NAME' in $PARENT_DIR..."
@@ -168,7 +188,6 @@ let
         if [ ! -f "$PROJECT_DIR/Packages/manifest.json" ] || ! grep -q '"com.unity.pipeline"' "$PROJECT_DIR/Packages/manifest.json"; then
           unity pipeline install --project-path "$PROJECT_DIR" || true
         fi
-        unity skill refresh || true
 
         if [ ! -f "$PROJECT_DIR/CLAUDE.md" ]; then
           cat > "$PROJECT_DIR/CLAUDE.md" <<'EOF'
@@ -251,9 +270,12 @@ in
     steam-test-run
   ];
 
-  home.sessionPath = [
-    "${config.home.homeDirectory}/.local/bin"
-  ];
+  home.activation.migrateUnityCli = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    if [ -f "${config.home.homeDirectory}/.local/bin/unity" ] && [ ! -L "${config.home.homeDirectory}/.local/bin/unity" ]; then
+      mkdir -p "${config.home.homeDirectory}/.local/share/unity-cli"
+      mv -f "${config.home.homeDirectory}/.local/bin/unity" "${config.home.homeDirectory}/.local/share/unity-cli/unity"
+    fi
+  '';
 
   home.sessionVariables = {
     DOTNET_ROOT = "${my-dotnet}";

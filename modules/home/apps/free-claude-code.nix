@@ -12,7 +12,11 @@ let
   };
 
   claude-free = pkgs.writeShellScriptBin "claude-free" ''
+    set -u
+
     CLAUDE_FREE_DIR="$HOME/.local/share/free-claude-code"
+    PID_FILE="$CLAUDE_FREE_DIR/fcc-server.pid"
+    LOG_FILE="$CLAUDE_FREE_DIR/proxy.log"
     mkdir -p "$CLAUDE_FREE_DIR"
 
     export UV_INSTALL_DIR="$CLAUDE_FREE_DIR/.uv"
@@ -21,29 +25,100 @@ let
     UV_BIN="$UV_INSTALL_DIR/uv"
 
     export NPM_CONFIG_PREFIX="$CLAUDE_FREE_DIR/.npm-global"
-    export PATH="$NPM_CONFIG_PREFIX/bin:$PATH"
+    export PATH="$NPM_CONFIG_PREFIX/bin:$UV_TOOL_BIN_DIR:$PATH"
 
-    if [ -d "$CLAUDE_FREE_DIR/.git" ]; then
-      echo "Migrating from old git-based installation to uv package..."
-      rm -rf "$CLAUDE_FREE_DIR"/* "$CLAUDE_FREE_DIR"/.* 2>/dev/null || true
-      mkdir -p "$CLAUDE_FREE_DIR"
-    fi
+    FCC_PORT="$(${pkgs.gnugrep}/bin/grep -E '^PORT=' "$HOME/.fcc/.env" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '"\r ' || true)"
+    FCC_PORT="''${FCC_PORT:-8082}"
+    HEALTH_URL="http://127.0.0.1:$FCC_PORT/health"
 
-    if [ ! -x "$UV_BIN" ]; then
+    # Fail stalled API calls instead of hanging indefinitely
+    export API_TIMEOUT_MS="''${API_TIMEOUT_MS:-120000}"
+
+    server_pids() {
+      {
+        [ -s "$PID_FILE" ] && cat "$PID_FILE"
+        ${pkgs.procps}/bin/pgrep -f "$UV_TOOL_BIN_DIR/fcc-server" || true
+      } | ${pkgs.gawk}/bin/awk 'NF && $1 ~ /^[0-9]+$/ && !seen[$1]++'
+    }
+
+    server_healthy() {
+      ${pkgs.curl}/bin/curl -fsS --max-time 2 --noproxy '*' "$HEALTH_URL" >/dev/null 2>&1
+    }
+
+    stop_server() {
+      local pids pid
+      pids="$(server_pids)"
+      if [ -n "$pids" ]; then
+        for pid in $pids; do
+          kill -TERM "$pid" 2>/dev/null || true
+        done
+        for _ in $(seq 1 20); do
+          local alive=0
+          for pid in $pids; do
+            if kill -0 "$pid" 2>/dev/null; then
+              alive=1
+              break
+            fi
+          done
+          [ "$alive" -eq 0 ] && break
+          sleep 0.1
+        done
+        for pid in $pids; do
+          kill -KILL "$pid" 2>/dev/null || true
+        done
+      fi
+      rm -f "$PID_FILE"
+    }
+
+    ensure_installed() {
+      if [ -d "$CLAUDE_FREE_DIR/.git" ]; then
+        echo "Migrating from old git-based installation to uv package..."
+        rm -rf "$CLAUDE_FREE_DIR"/* "$CLAUDE_FREE_DIR"/.* 2>/dev/null || true
+        mkdir -p "$CLAUDE_FREE_DIR"
+      fi
+
+      if [ ! -x "$UV_BIN" ]; then
         echo "Installing standalone uv..."
-        ${pkgs.curl}/bin/curl -LsSf https://astral.sh/uv/install.sh | env INSTALLER_NO_MODIFY_PATH=1 UV_INSTALL_DIR="$UV_INSTALL_DIR" sh
-    fi
+        ${pkgs.curl}/bin/curl -LsSf --max-time 30 https://astral.sh/uv/install.sh \
+          | env INSTALLER_NO_MODIFY_PATH=1 UV_INSTALL_DIR="$UV_INSTALL_DIR" sh
+      fi
 
-    if ! ${pkgs.procps}/bin/pgrep -f "fcc-server" > /dev/null; then
-        "$UV_BIN" self update --quiet 2>/dev/null || true
-        echo "Installing / Updating free-claude-code wrapper..."
-        "$UV_BIN" tool install --force free-claude-code --quiet
-    fi
+      if [ ! -x "$UV_TOOL_BIN_DIR/fcc-server" ] || [ ! -x "$UV_TOOL_BIN_DIR/fcc-claude" ]; then
+        echo "Installing free-claude-code..."
+        "$UV_BIN" tool install free-claude-code --quiet
+      fi
 
-    if ! command -v claude >/dev/null 2>&1; then
+      if ! command -v claude >/dev/null 2>&1; then
         echo "Installing official Claude Code CLI..."
         ${pkgs.nodejs}/bin/npm install -g @anthropic-ai/claude-code --quiet
-    fi
+      fi
+    }
+
+    case "''${1:-}" in
+      --fcc-stop)
+        stop_server
+        echo "Stopped fcc-server."
+        exit 0
+        ;;
+      --fcc-logs)
+        exec tail -n 100 -f "$LOG_FILE"
+        ;;
+      --fcc-update)
+        ensure_installed
+        stop_server
+        echo "Updating uv, free-claude-code, and Claude Code..."
+        "$UV_BIN" self update 2>/dev/null || true
+        "$UV_BIN" tool upgrade free-claude-code || "$UV_BIN" tool install --force free-claude-code
+        ${pkgs.nodejs}/bin/npm install -g @anthropic-ai/claude-code@latest
+        exit 0
+        ;;
+      --fcc-restart)
+        shift
+        stop_server
+        ;;
+    esac
+
+    ensure_installed
 
     ${pkgs.python3}/bin/python3 -c '
 import json, os
@@ -58,52 +133,73 @@ if os.path.exists(path):
 if not isinstance(data, dict):
     data = {}
 servers = data.setdefault("mcpServers", {})
-servers["de-deals"] = {
+desired = {
     "type": "stdio",
     "command": "mcp-de-deals",
     "args": []
 }
-with open(path, "w") as f:
-    json.dump(data, f, indent=2)
+if servers.get("de-deals") != desired:
+    servers["de-deals"] = desired
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2)
 '
 
-    if ! ${pkgs.procps}/bin/pgrep -f "fcc-server" > /dev/null; then
-        echo "Starting fcc-server proxy..."
-        "$UV_TOOL_BIN_DIR/fcc-server" > "$CLAUDE_FREE_DIR/proxy.log" 2>&1 &
+    # Replace any lingering proxy process that fails /health instead of reusing a deadlocked instance
+    if server_healthy; then
+      echo "fcc-server is healthy on port $FCC_PORT. Connecting..."
+    else
+      if [ -n "$(server_pids)" ]; then
+        echo "Found unresponsive fcc-server; restarting it..."
+        stop_server
+      fi
 
-        sleep 2
+      echo "Starting fcc-server proxy..."
+      "$UV_TOOL_BIN_DIR/fcc-server" > "$LOG_FILE" 2>&1 &
+      SERVER_PID=$!
+      printf '%s\n' "$SERVER_PID" > "$PID_FILE"
 
-        if ! ${pkgs.procps}/bin/pgrep -f "fcc-server" > /dev/null; then
-          echo "Error: fcc-server crashed! Check proxy.log in $CLAUDE_FREE_DIR for details."
-          cat "$CLAUDE_FREE_DIR/proxy.log"
+      READY=0
+      for _ in $(seq 1 30); do
+        if server_healthy; then
+          READY=1
+          break
+        fi
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+          echo "Error: fcc-server crashed! Last lines of $LOG_FILE:" >&2
+          tail -n 40 "$LOG_FILE" >&2 || true
+          rm -f "$PID_FILE"
           exit 1
         fi
-    else
-        echo "fcc-server is already running. Connecting to existing instance..."
+        sleep 0.5
+      done
+
+      if [ "$READY" -ne 1 ]; then
+        echo "Error: fcc-server did not become healthy within 15s. Last lines of $LOG_FILE:" >&2
+        tail -n 40 "$LOG_FILE" >&2 || true
+        stop_server
+        exit 1
+      fi
     fi
 
-    if [ ! -f "$CLAUDE_FREE_DIR/.configured" ] && [ ! -L "$HOME/.fcc/.env" ]; then
+    if [ ! -f "$CLAUDE_FREE_DIR/.configured" ] && [ ! -e "$HOME/.fcc/.env" ]; then
       echo "--------------------------------------------------------"
       echo "Opening the local Admin UI in your browser..."
       echo "Please configure your API keys (e.g. OpenRouter, etc.)."
       echo "--------------------------------------------------------"
-
-      ADMIN_URL=$(${pkgs.gnugrep}/bin/grep -oE "http://(127\.0\.0\.1|localhost):[0-9]+/admin" "$CLAUDE_FREE_DIR/proxy.log" | head -n 1)
-      if [ -z "$ADMIN_URL" ]; then
-         ADMIN_URL="http://127.0.0.1:8082/admin"
-      fi
-
-      ${pkgs.xdg-utils}/bin/xdg-open "$ADMIN_URL" || true
-      read -p "Once you click 'Apply' in the browser, press [Enter] here to launch Claude Code..."
+      ${pkgs.xdg-utils}/bin/xdg-open "http://127.0.0.1:$FCC_PORT/admin" || true
+      read -r -p "Once you click 'Apply' in the browser, press [Enter] here to launch Claude Code..."
       touch "$CLAUDE_FREE_DIR/.configured"
     fi
 
+    cleanup() {
+      if ! ${pkgs.procps}/bin/pgrep -f "$UV_TOOL_BIN_DIR/fcc-claude" >/dev/null 2>&1; then
+        stop_server
+      fi
+    }
+    trap cleanup EXIT INT TERM
+
     echo "Launching Claude Code via fcc-claude..."
     "$UV_TOOL_BIN_DIR/fcc-claude" "$@"
-
-    if ! ${pkgs.procps}/bin/pgrep -f "fcc-claude" > /dev/null; then
-        ${pkgs.procps}/bin/pkill -f "fcc-server" 2>/dev/null || true
-    fi
   '';
 in
 {
@@ -113,7 +209,9 @@ in
     pkgs.nodejs
     pkgs.xdg-utils
     pkgs.gnugrep
+    pkgs.gawk
     pkgs.procps
+    pkgs.curl
   ];
 
   home.sessionPath = [

@@ -29,7 +29,7 @@ in
     modesetting.enable = true;
     powerManagement.enable = true;
     powerManagement.finegrained = true;
-    open = false;
+    open = true;
     nvidiaSettings = true;
     package = config.boot.kernelPackages.nvidiaPackages.stable;
 
@@ -45,7 +45,6 @@ in
   };
 
   boot.extraModprobeConfig = ''
-    options nvidia NVreg_EnableGpuFirmware=0
     options nvidia_drm fbdev=0
   '';
 
