@@ -96,7 +96,7 @@
 
   users.users.boredvoidater = {
     isNormalUser = true;
-    extraGroups = [ "wheel" "networkmanager" "video" "audio" "bluetooth" "dialout" "cdrom" "input" "render" "uinput" "kvm"];
+    extraGroups = [ "wheel" "networkmanager" "video" "audio" "bluetooth" "dialout" "cdrom" "input" "render" "uinput" "kvm" "plugdev"];
     home = "/home/boredvoidater";
   };
 
