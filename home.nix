@@ -42,6 +42,7 @@
     ./modules/home/apps/employment-tracker.nix
     ./modules/home/apps/yt-radar.nix
     ./modules/home/apps/storage.nix
+    ./modules/home/apps/video-pipeline/default.nix
   ];
 
   home.username = meta.username;

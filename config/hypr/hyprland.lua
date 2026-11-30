@@ -185,6 +185,12 @@ hl.bind(mainMod .. " + SHIFT + S", hl.dsp.exec_cmd("bash ~/.config/vicinae/scrip
 hl.bind(mainMod .. " + SHIFT + T", hl.dsp.exec_cmd("bash ~/.config/vicinae/scripts/ocr.sh"))
 hl.bind(mainMod .. " + SHIFT + A", hl.dsp.exec_cmd("wl-clicker toggle"))
 
+-- Video Recording Checkpoints (OBS + vidpipe)
+hl.bind(mainMod .. " + F9", hl.dsp.exec_cmd("vidpipe obs checkpoint"))
+hl.bind(mainMod .. " + SHIFT + F9", hl.dsp.exec_cmd("vidpipe obs note-prompt"))
+hl.bind(mainMod .. " + F10", hl.dsp.exec_cmd("vidpipe obs redo"))
+hl.bind(mainMod .. " + SHIFT + F10", hl.dsp.exec_cmd("vidpipe obs scrap 10"))
+
 -- Audio & Brightness
 hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("pamixer -i 5"), { repeating = true })
 hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd("pamixer -d 5"), { repeating = true })
