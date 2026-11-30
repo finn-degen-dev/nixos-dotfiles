@@ -70,6 +70,11 @@ let
     URLAllowlist = [
       "studio.youtube.com"
       "accounts.youtube.com"
+      "youtube.com/account"
+      "youtube.com/channel_switcher"
+      "youtube.com/create_channel"
+      "youtube.com/signin"
+      "youtube.com/Logout"
     ];
     IncognitoModeAvailability = 1;
     BrowserGuestModeEnabled = false;
