@@ -41,6 +41,7 @@
     ./modules/home/apps/paisa.nix
     ./modules/home/apps/employment-tracker.nix
     ./modules/home/apps/yt-radar.nix
+    ./modules/home/apps/storage.nix
   ];
 
   home.username = meta.username;
