@@ -33,6 +33,13 @@ let
         fi
       }
 
+      clear_dir() {
+        local target="$1"
+        if [ -d "$target" ]; then
+          find "$target" -mindepth 1 -delete 2>/dev/null || true
+        fi
+      }
+
       free_bytes() {
         df --output=avail -B1 / | tail -n 1 | tr -d '[:space:]'
       }
@@ -59,11 +66,12 @@ let
       UV_CACHE="''${XDG_CACHE_HOME:-$HOME/.cache}/uv"
       echo "Safe cache sizes: thumbnails=$(dir_size "$THUMB_DIR"), uv=$(dir_size "$UV_CACHE"), pip=$(dir_size "$PIP_CACHE")"
       if ask "Clean thumbnails, uv, and pip caches?"; then
-        rm -rf "$THUMB_DIR"/* "$PIP_CACHE"/* 2>/dev/null || true
+        clear_dir "$THUMB_DIR"
+        clear_dir "$PIP_CACHE"
         if command -v uv >/dev/null 2>&1; then
           uv cache clean || true
         else
-          rm -rf "$UV_CACHE"/* 2>/dev/null || true
+          clear_dir "$UV_CACHE"
         fi
       fi
       echo ""
