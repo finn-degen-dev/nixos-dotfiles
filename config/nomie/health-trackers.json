@@ -1,0 +1,117 @@
+{
+  "version": "6.0",
+  "trackers": {
+    "headache": {
+      "tag": "headache",
+      "type": "range",
+      "label": "Headache",
+      "color": "#e05555",
+      "min": 1,
+      "max": 10,
+      "default": 5,
+      "math": "average",
+      "emoji": "🤕"
+    },
+    "fever": {
+      "tag": "fever",
+      "type": "numeric",
+      "label": "Fever",
+      "color": "#ea6969",
+      "min": 35.0,
+      "max": 42.0,
+      "uom": "celsius",
+      "math": "max",
+      "emoji": "🌡️"
+    },
+    "sore_throat": {
+      "tag": "sore_throat",
+      "type": "range",
+      "label": "Sore Throat",
+      "color": "#e07a3c",
+      "min": 1,
+      "max": 10,
+      "default": 4,
+      "math": "average",
+      "emoji": "🗣️"
+    },
+    "positional": {
+      "tag": "positional",
+      "type": "tick",
+      "label": "Worse Standing",
+      "color": "#a855f7",
+      "math": "sum",
+      "emoji": "🧍"
+    },
+    "aura": {
+      "tag": "aura",
+      "type": "tick",
+      "label": "Aura",
+      "color": "#3a86ff",
+      "math": "sum",
+      "emoji": "✨"
+    },
+    "ibuprofen": {
+      "tag": "ibuprofen",
+      "type": "numeric",
+      "label": "Ibuprofen",
+      "color": "#3bb36a",
+      "uom": "mg",
+      "default": 400,
+      "math": "sum",
+      "emoji": "💊"
+    },
+    "sleep": {
+      "tag": "sleep",
+      "type": "numeric",
+      "label": "Sleep",
+      "color": "#4c50bc",
+      "uom": "hour",
+      "min": 0,
+      "max": 16,
+      "math": "sum",
+      "emoji": "😴"
+    },
+    "cold_chills": {
+      "tag": "cold_chills",
+      "type": "tick",
+      "label": "Felt Cold / Chills",
+      "color": "#2ec4b6",
+      "math": "sum",
+      "emoji": "🥶"
+    },
+    "skipped_meal": {
+      "tag": "skipped_meal",
+      "type": "tick",
+      "label": "Skipped Meal / Fasting",
+      "color": "#d4a34b",
+      "math": "sum",
+      "emoji": "🍽️"
+    },
+    "heavy_exercise": {
+      "tag": "heavy_exercise",
+      "type": "tick",
+      "label": "Heavy Exercise / Strain",
+      "color": "#bc7cf8",
+      "math": "sum",
+      "emoji": "🏋️"
+    }
+  },
+  "boards": [
+    {
+      "id": "health",
+      "label": "Symptoms & Vitals",
+      "trackers": [
+        "headache",
+        "fever",
+        "sore_throat",
+        "positional",
+        "aura",
+        "ibuprofen",
+        "sleep",
+        "cold_chills",
+        "skipped_meal",
+        "heavy_exercise"
+      ]
+    }
+  ]
+}

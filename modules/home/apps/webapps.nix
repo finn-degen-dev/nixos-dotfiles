@@ -182,7 +182,7 @@ let
       name = "Nomie";
       genericName = "Health & Symptom Tracker";
       comment = "Offline quantified self and symptom correlation tracker";
-      url = "https://v6.nomie.app";
+      url = "https://open-nomie.github.io";
       categories = [ "Utility" "Office" ];
     };
 
