@@ -11,22 +11,24 @@
     {
       "id": "health",
       "label": "Symptoms & Vitals",
-      "trackers": [
-        "headache",
-        "fever",
-        "sore_throat",
-        "positional",
-        "aura",
-        "ibuprofen",
-        "sleep",
-        "cold_chills",
-        "skipped_meal",
-        "heavy_exercise"
+      "elements": [
+        "#headache",
+        "#fever",
+        "#sore_throat",
+        "#positional",
+        "#aura",
+        "#ibuprofen",
+        "#sleep",
+        "#cold_chills",
+        "#skipped_meal",
+        "#heavy_exercise"
       ]
     }
   ],
+  "events": [],
   "trackers": {
-    "headache": {
+    "#headache": {
+      "id": "health-headache",
       "tag": "headache",
       "type": "range",
       "label": "Headache",
@@ -34,10 +36,16 @@
       "min": 1,
       "max": 10,
       "default": 5,
-      "math": "average",
-      "emoji": "🤕"
+      "math": "mean",
+      "ignore_zeros": false,
+      "uom": "num",
+      "emoji": "🤕",
+      "one_tap": false,
+      "include": "",
+      "hidden": false
     },
-    "fever": {
+    "#fever": {
+      "id": "health-fever",
       "tag": "fever",
       "type": "value",
       "label": "Fever",
@@ -45,10 +53,15 @@
       "min": 35.0,
       "max": 42.0,
       "uom": "celsius",
-      "math": "max",
-      "emoji": "🌡️"
+      "math": "mean",
+      "ignore_zeros": false,
+      "emoji": "🌡️",
+      "one_tap": false,
+      "include": "",
+      "hidden": false
     },
-    "sore_throat": {
+    "#sore_throat": {
+      "id": "health-sore-throat",
       "tag": "sore_throat",
       "type": "range",
       "label": "Sore Throat",
@@ -56,26 +69,44 @@
       "min": 1,
       "max": 10,
       "default": 4,
-      "math": "average",
-      "emoji": "🗣️"
+      "math": "mean",
+      "ignore_zeros": false,
+      "uom": "num",
+      "emoji": "🗣️",
+      "one_tap": false,
+      "include": "",
+      "hidden": false
     },
-    "positional": {
+    "#positional": {
+      "id": "health-positional",
       "tag": "positional",
       "type": "tick",
       "label": "Worse Standing",
       "color": "#a855f7",
       "math": "sum",
-      "emoji": "🧍"
+      "ignore_zeros": false,
+      "uom": "num",
+      "emoji": "🧍",
+      "one_tap": false,
+      "include": "",
+      "hidden": false
     },
-    "aura": {
+    "#aura": {
+      "id": "health-aura",
       "tag": "aura",
       "type": "tick",
       "label": "Aura",
       "color": "#3a86ff",
       "math": "sum",
-      "emoji": "✨"
+      "ignore_zeros": false,
+      "uom": "num",
+      "emoji": "✨",
+      "one_tap": false,
+      "include": "",
+      "hidden": false
     },
-    "ibuprofen": {
+    "#ibuprofen": {
+      "id": "health-ibuprofen",
       "tag": "ibuprofen",
       "type": "value",
       "label": "Ibuprofen",
@@ -83,9 +114,14 @@
       "uom": "mg",
       "default": 400,
       "math": "sum",
-      "emoji": "💊"
+      "ignore_zeros": false,
+      "emoji": "💊",
+      "one_tap": false,
+      "include": "",
+      "hidden": false
     },
-    "sleep": {
+    "#sleep": {
+      "id": "health-sleep",
       "tag": "sleep",
       "type": "value",
       "label": "Sleep",
@@ -94,31 +130,58 @@
       "min": 0,
       "max": 16,
       "math": "sum",
-      "emoji": "😴"
+      "ignore_zeros": false,
+      "emoji": "😴",
+      "one_tap": false,
+      "include": "",
+      "hidden": false
     },
-    "cold_chills": {
+    "#cold_chills": {
+      "id": "health-cold-chills",
       "tag": "cold_chills",
       "type": "tick",
       "label": "Felt Cold / Chills",
       "color": "#2ec4b6",
       "math": "sum",
-      "emoji": "🥶"
+      "ignore_zeros": false,
+      "uom": "num",
+      "emoji": "🥶",
+      "one_tap": false,
+      "include": "",
+      "hidden": false
     },
-    "skipped_meal": {
+    "#skipped_meal": {
+      "id": "health-skipped-meal",
       "tag": "skipped_meal",
       "type": "tick",
       "label": "Skipped Meal / Fasting",
       "color": "#d4a34b",
       "math": "sum",
-      "emoji": "🍽️"
+      "ignore_zeros": false,
+      "uom": "num",
+      "emoji": "🍽️",
+      "one_tap": false,
+      "include": "",
+      "hidden": false
     },
-    "heavy_exercise": {
+    "#heavy_exercise": {
+      "id": "health-heavy-exercise",
       "tag": "heavy_exercise",
       "type": "tick",
       "label": "Heavy Exercise / Strain",
       "color": "#bc7cf8",
       "math": "sum",
-      "emoji": "🏋️"
+      "ignore_zeros": false,
+      "uom": "num",
+      "emoji": "🏋️",
+      "one_tap": false,
+      "include": "",
+      "hidden": false
     }
-  }
+  },
+  "people": {},
+  "locations": [],
+  "dashboards": [],
+  "context": {},
+  "pointers": []
 }
