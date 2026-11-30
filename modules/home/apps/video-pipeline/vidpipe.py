@@ -7,14 +7,12 @@ import base64
 import fcntl
 import hashlib
 import json
-import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
-import urllib.parse
 import wave
 from pathlib import Path
 from typing import Any
@@ -225,7 +223,6 @@ async def cmd_obs_action(action: str, label: str = "", scrap_sec: float = 10.0) 
                 notify("OBS Pipeline", "Recording active, but could not locate output file.", urgency="critical")
                 return 1
 
-            # Best-effort chapter creation when recording Hybrid MP4
             if action == "checkpoint":
                 chap_title = label or f"CP @ {fmt_tc(t_ms / 1000.0)}"
                 try:
@@ -383,7 +380,6 @@ async def cmd_obs_watch() -> int:
     while True:
         try:
             async with websockets.connect(uri, open_timeout=2.0, close_timeout=2.0) as ws:
-                # 64 = Outputs event group (RecordStateChanged)
                 await obs_identify(ws, password, event_subscriptions=64)
                 rec = await obs_request(ws, "GetRecordStatus", req_id="init_status")
                 dir_res = await obs_request(ws, "GetRecordDirectory", req_id="init_dir")
@@ -481,10 +477,6 @@ async def cmd_obs_watch() -> int:
 
 
 def compute_kept_intervals(markers: list[dict[str, Any]], total_ms: int) -> tuple[list[tuple[float, float]], list[dict[str, Any]]]:
-    """
-    Resolve checkpoints, redos, and scraps into kept intervals (in seconds)
-    plus clean checkpoint metadata.
-    """
     sorted_m = sorted(markers, key=lambda m: int(m.get("t_ms", 0)))
     last_cp_ms = 0
     cuts_ms: list[tuple[int, int]] = []
@@ -515,7 +507,6 @@ def compute_kept_intervals(markers: list[dict[str, Any]], total_ms: int) -> tupl
                 "label": m.get("label", ""),
             })
 
-    # Merge overlapping cut intervals
     cuts_ms.sort()
     merged_cuts: list[tuple[int, int]] = []
     for cs, ce in cuts_ms:
@@ -612,9 +603,9 @@ def detect_silences(
 def build_speech_segments(
     kept_ranges: list[tuple[float, float]],
     silences: list[tuple[float, float]],
-    pad_before: float = 0.12,
-    pad_after: float = 0.14,
-    min_gap: float = 0.22,
+    pad_before: float = 0.09,
+    pad_after: float = 0.11,
+    min_gap: float = 0.18,
     min_seg_dur: float = 0.20,
 ) -> list[dict[str, Any]]:
     raw_segments: list[tuple[float, float]] = []
@@ -636,10 +627,9 @@ def build_speech_segments(
         if r_end - cursor >= min_seg_dur:
             raw_segments.append((cursor, r_end))
 
-    # Merge any near-adjacent segments
     merged: list[tuple[float, float]] = []
     for s, e in raw_segments:
-        if not merged or s - merged[-1][1] > 0.15:
+        if not merged or s - merged[-1][1] > 0.14:
             merged.append((s, e))
         else:
             merged[-1] = (merged[-1][0], max(merged[-1][1], e))
@@ -827,20 +817,17 @@ def build_contact_sheets(
 
     candidates: list[tuple[float, float, str]] = []
 
-    # 1. Periodic clean-timeline frames
     t = 0.5
     while t < clean_total:
         candidates.append((t, clean_to_src(t, segments), "periodic"))
         t += max(2.0, interval)
 
-    # 2. Post-checkpoint / note frames
     for m in markers:
         src_t = float(m.get("src_ms", 0)) / 1000.0 + 0.4
         ct = src_to_clean(src_t, segments)
         if ct is not None:
             candidates.append((ct, src_t, m.get("label", "checkpoint")))
 
-    # 3. Visual scene transitions within kept segments
     for st in detect_scene_changes(video_path):
         ct = src_to_clean(st, segments)
         if ct is not None:
@@ -848,7 +835,6 @@ def build_contact_sheets(
 
     candidates.sort(key=lambda x: x[0])
 
-    # Deduplicate closer than 2.0s (or wider if over max_frames)
     min_spacing = 2.0
     if len(candidates) > max_frames:
         min_spacing = max(2.0, clean_total / max_frames)
@@ -966,7 +952,7 @@ def summarize_cursor_hints(
 
 def write_brief_markdown(ctx: dict[str, Any], brief_path: Path) -> None:
     lines = [
-        f"# Video Edit Brief: {Path(ctx['video']).name}",
+        f"# Video Edit Brief (Screen-First): {Path(ctx['video']).name}",
         "",
         f"- **Resolution / FPS:** {ctx['media']['width']}x{ctx['media']['height']} @ {ctx['media']['fps']:.2f} fps",
         f"- **Raw duration:** {fmt_tc(ctx['media']['duration'])}",
@@ -1001,7 +987,8 @@ def write_brief_markdown(ctx: dict[str, Any], brief_path: Path) -> None:
         "",
         "---",
         "## Instructions for AI Editor -> Output `edit_plan.json`",
-        "Generate a JSON file named `edit_plan.json` (timestamps in **clean timeline seconds** unless noted) with:",
+        "Style: **Screen-First** (zero extra assets, tight cuts, cursor-guided zooms, occasional 1-3 word plain monospace punchlines).",
+        "Generate `edit_plan.json` (timestamps in **clean timeline seconds**):",
         "```json",
         json.dumps(
             {
@@ -1021,7 +1008,10 @@ def write_brief_markdown(ctx: dict[str, Any], brief_path: Path) -> None:
                     {"start": 12.4, "end": 15.0, "reason": "ramble / filler"}
                 ],
                 "chapters": [
-                    {"at": 0.0, "title": "01 // Setup", "duration": 2.6}
+                    {"at": 0.0, "title": "01 // Setup", "duration": 2.2}
+                ],
+                "punchlines": [
+                    {"at": 4.5, "duration": 0.8, "text": "KEIN BOT.", "dim_bg": True}
                 ],
                 "zooms": [
                     {
@@ -1077,12 +1067,23 @@ def cmd_prep(args: argparse.Namespace) -> int:
     if audio_stream >= media["audio_streams"]:
         audio_stream = 0
 
+    min_sil = 0.32 if args.tight else args.min_silence
     print(f"[2/5] Detecting silences on audio stream #{audio_stream}...")
     if media["audio_streams"] > 0:
-        silences = detect_silences(video_path, audio_stream, args.noise_db, args.min_silence)
+        silences = detect_silences(video_path, audio_stream, args.noise_db, min_sil)
     else:
         silences = []
-    segments = build_speech_segments(kept_ranges, silences)
+    if args.tight:
+        segments = build_speech_segments(
+            kept_ranges,
+            silences,
+            pad_before=0.06,
+            pad_after=0.08,
+            min_gap=0.14,
+            min_seg_dur=0.18,
+        )
+    else:
+        segments = build_speech_segments(kept_ranges, silences)
     clean_duration = segments[-1]["clean_end"] if segments else 0.0
     print(f"      Kept {len(segments)} speech segments ({fmt_tc(clean_duration)} clean vs {fmt_tc(media['duration'])} raw)")
 
@@ -1130,7 +1131,7 @@ def cmd_prep(args: argparse.Namespace) -> int:
         "cursor_hints": cursor_hints,
     }
 
-    print(f"[5/5] Generating rough Kdenlive cut & BRIEF.md...")
+    print("[5/5] Generating rough Kdenlive cut & BRIEF.md...")
     rough_plan = {
         "frame_scale": 0.94,
         "enable_subtitles": bool(srt_path.is_file()),
@@ -1197,7 +1198,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="vidpipe", description="OBS -> Whisper/Vision -> Kdenlive Video Pipeline")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    # obs
     p_obs = sub.add_parser("obs", help="Control OBS checkpoints & recording watcher")
     obs_sub = p_obs.add_subparsers(dest="obs_cmd", required=True)
     p_cp = obs_sub.add_parser("checkpoint", help="Mark a good checkpoint at current OBS record time")
@@ -1211,7 +1211,6 @@ def main() -> int:
     obs_sub.add_parser("status", help="Show OBS WebSocket & recording status")
     obs_sub.add_parser("watch", help="Run background OBS + Hyprland cursor/window watcher")
 
-    # prep
     p_prep = sub.add_parser("prep", help="Prune redos, detect silences, transcribe & build contact sheets")
     p_prep.add_argument("video", help="Path to OBS recording")
     p_prep.add_argument("-o", "--out-dir", default="", help="Output directory for edit pack")
@@ -1221,9 +1220,9 @@ def main() -> int:
     p_prep.add_argument("--audio-stream", type=int, default=0, help="Audio stream index for Mic (default: 0)")
     p_prep.add_argument("--noise-db", type=float, default=-34.0, help="Silence threshold in dB (default: -34)")
     p_prep.add_argument("--min-silence", type=float, default=0.45, help="Minimum silence duration in sec")
+    p_prep.add_argument("--tight", action="store_true", help="Extra-snappy micro-cut silence trimming")
     p_prep.add_argument("--interval", type=float, default=8.0, help="Periodic screenshot interval in sec")
 
-    # build
     p_build = sub.add_parser("build", help="Generate a polished .kdenlive project from context.json + edit_plan.json")
     p_build.add_argument("context", help="Path to context.json")
     p_build.add_argument("plan", nargs="?", default="", help="Path to edit_plan.json")

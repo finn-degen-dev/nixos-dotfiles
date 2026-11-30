@@ -170,6 +170,14 @@ let
       categories = [ "Development" "Utility" ];
     };
 
+    youtube-studio = {
+      name = "YouTube Studio";
+      genericName = "Creator Dashboard";
+      comment = "Manage your YouTube channel without the main feed or Shorts";
+      url = "https://studio.youtube.com";
+      categories = [ "AudioVideo" "Network" ];
+    };
+
     control4free = {
       name = "Control4Free";
       genericName = "PS4 Virtual DualShock";

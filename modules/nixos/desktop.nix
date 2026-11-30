@@ -67,6 +67,10 @@ let
       "twitter.com"
       "twitch.tv"
     ];
+    URLAllowlist = [
+      "studio.youtube.com"
+      "accounts.youtube.com"
+    ];
     IncognitoModeAvailability = 1;
     BrowserGuestModeEnabled = false;
     BrowserAddPersonEnabled = false;

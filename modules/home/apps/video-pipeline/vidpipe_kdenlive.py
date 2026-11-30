@@ -152,7 +152,6 @@ def apply_drop_ranges(
 def resolve_zoom_target(
     zoom: dict[str, Any],
     cursor_events: list[dict[str, Any]],
-    segments: list[dict[str, Any]],
     src_mid: float,
 ) -> tuple[float, float]:
     presets = {
@@ -198,7 +197,7 @@ def build_qtblend_rect_keyframes(
 
     kf: list[tuple[int, str, str]] = [(clip_in_f, "", base_rect)]
 
-    ease_frames = max(6, int(round(0.35 * fps)))
+    ease_frames = max(6, int(round(0.32 * fps)))
     for z in zooms:
         zs = float(z["start"])
         ze = float(z["end"])
@@ -222,7 +221,7 @@ def build_qtblend_rect_keyframes(
                 src_mid = seg["src_start"] + ((zs + ze) / 2.0 - seg["clean_start"])
                 break
 
-        cx, cy = resolve_zoom_target(z, cursor_events, segments, src_mid)
+        cx, cy = resolve_zoom_target(z, cursor_events, src_mid)
         zw = int(round(width * z_scale))
         zh = int(round(height * z_scale))
         zx = max(width - zw, min(0, int(round(width / 2.0 - cx * zw))))
@@ -237,7 +236,6 @@ def build_qtblend_rect_keyframes(
         if f_e > f_out_start:
             kf.append((f_e, "i=", base_rect))
 
-    # Deduplicate same-frame keys preserving order
     dedup: dict[int, tuple[str, str]] = {}
     for frame_num, mode, val in sorted(kf, key=lambda x: x[0]):
         dedup[frame_num] = (mode, val)
@@ -324,6 +322,81 @@ def make_chapter_title_xml(
         },
     )
     t_content.text = title
+
+    ET.SubElement(root, "startviewport", {"rect": f"0,0,{width},{height}"})
+    ET.SubElement(root, "endviewport", {"rect": f"0,0,{width},{height}"})
+    ET.SubElement(root, "background", {"color": "0,0,0,0"})
+    return '<?xml version="1.0"?>\n' + ET.tostring(root, encoding="unicode")
+
+
+def make_punchline_title_xml(
+    text: str,
+    width: int,
+    height: int,
+    dur_frames: int,
+    palette: dict[str, str],
+    dim_bg: bool = True,
+) -> str:
+    """Minimal plain monospace punchline overlay (zero cards/decorations)."""
+    font = palette.get("font", "JetBrainsMono Nerd Font")
+    text_col = hex_to_rgba_tuple(palette.get("text", "#e6e6ea"), 255)
+    scrim_col = hex_to_rgba_tuple(palette.get("base", "#0d0e11"), 205 if dim_bg else 0)
+
+    root = ET.Element(
+        "kdenlivetitle",
+        {
+            "duration": str(dur_frames),
+            "out": str(max(1, dur_frames - 1)),
+            "width": str(width),
+            "height": str(height),
+            "LC_NUMERIC": "C",
+        },
+    )
+
+    if dim_bg:
+        scrim = ET.SubElement(root, "item", {"z-index": "1", "type": "QGraphicsRectItem"})
+        ps = ET.SubElement(scrim, "position", {"x": "0", "y": "0"})
+        ET.SubElement(ps, "transform", {"zoom": "100"}).text = "1,0,0,0,1,0,0,0,1"
+        ET.SubElement(
+            scrim,
+            "content",
+            {
+                "rect": f"0,0,{width},{height}",
+                "penwidth": "0",
+                "pencolor": scrim_col,
+                "brushcolor": scrim_col,
+            },
+        )
+
+    txt_item = ET.SubElement(root, "item", {"z-index": "2", "type": "QGraphicsTextItem"})
+    box_w = int(width * 0.86)
+    box_h = 120
+    pos_t = ET.SubElement(
+        txt_item,
+        "position",
+        {"x": str((width - box_w) // 2), "y": str((height - box_h) // 2)},
+    )
+    ET.SubElement(pos_t, "transform").text = "1,0,0,0,1,0,0,0,1"
+    t_content = ET.SubElement(
+        txt_item,
+        "content",
+        {
+            "font": font,
+            "font-pixel-size": "78",
+            "font-weight": "75",
+            "font-italic": "0",
+            "font-underline": "0",
+            "letter-spacing": "0",
+            "font-color": text_col,
+            "font-outline": "0",
+            "font-outline-color": "0,0,0,255",
+            "shadow": "1;#cc000000;6;2;4",
+            "alignment": "4",
+            "box-width": str(box_w),
+            "box-height": str(box_h),
+        },
+    )
+    t_content.text = text
 
     ET.SubElement(root, "startviewport", {"rect": f"0,0,{width},{height}"})
     ET.SubElement(root, "endviewport", {"rect": f"0,0,{width},{height}"})
@@ -446,14 +519,12 @@ def make_callout_title_xml(
 
 def filter_and_shift_transcript(
     transcript: list[dict[str, Any]],
-    old_segments: list[dict[str, Any]],
     new_segments: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     if not transcript or not new_segments:
         return []
     out: list[dict[str, Any]] = []
     for item in transcript:
-        # Locate midpoint in raw source seconds
         src_mid = (float(item["src_start"]) + float(item["src_end"])) / 2.0
         for ns in new_segments:
             if ns["src_start"] - 0.05 <= src_mid <= ns["src_end"] + 0.05:
@@ -503,6 +574,7 @@ def build_kdenlive_project(
     zooms = plan.get("zooms", [])
     chapters = plan.get("chapters", [])
     callouts = plan.get("callouts", [])
+    punchlines = plan.get("punchlines", [])
     cursor_events = ctx.get("cursor_events", [])
 
     seq_uuid = "{" + str(uuid.uuid4()) + "}"
@@ -537,7 +609,6 @@ def build_kdenlive_project(
         },
     )
 
-    # Black track producer
     black_prod = ET.SubElement(
         mlt,
         "producer",
@@ -554,7 +625,6 @@ def build_kdenlive_project(
     bin_items: list[str] = []
     next_k_id = 4
 
-    # Backdrop color clip
     bg_prod = ET.SubElement(
         mlt,
         "producer",
@@ -574,7 +644,6 @@ def build_kdenlive_project(
     next_k_id += 1
     bin_items.append("producer_backdrop")
 
-    # Main media bin chain
     main_k_id = next_k_id
     next_k_id += 1
     bin_chain = ET.SubElement(
@@ -595,7 +664,6 @@ def build_kdenlive_project(
     add_prop(bin_chain, "kdenlive:folderid", "-1")
     bin_items.append("chain_main_bin")
 
-    # Optional music & SFX bin chains
     music_cfg = plan.get("music", {}) or {}
     music_path = str(music_cfg.get("path") or "").strip()
     music_k_id = None
@@ -637,8 +705,9 @@ def build_kdenlive_project(
             bin_items.append(cid)
             sfx_map[sfx_key] = (cid, sk_id)
 
-    # Title producers (Chapters & Callouts)
-    title_placements: list[dict[str, Any]] = []
+    v3_placements: list[dict[str, Any]] = []
+    v4_placements: list[dict[str, Any]] = []
+
     for idx, ch in enumerate(chapters):
         dur_s = float(ch.get("duration", 2.4))
         dur_f = max(12, sec_to_frames(dur_s, fps))
@@ -660,7 +729,41 @@ def build_kdenlive_project(
         add_prop(prod, "kdenlive:folderid", "-1")
         add_prop(prod, "xmldata", make_chapter_title_xml(str(ch.get("title", "")), width, height, dur_f, palette))
         bin_items.append(pid)
-        title_placements.append({"pid": pid, "at": float(ch.get("at", 0.0)), "dur_f": dur_f, "track": "V4"})
+        v4_placements.append({"pid": pid, "k_id": str(k_id), "at": float(ch.get("at", 0.0)), "dur_f": dur_f})
+
+    for idx, pline in enumerate(punchlines):
+        dur_s = float(pline.get("duration", 0.9))
+        dur_f = max(8, sec_to_frames(dur_s, fps))
+        pid = f"producer_punch_{idx}"
+        k_id = next_k_id
+        next_k_id += 1
+        prod = ET.SubElement(
+            mlt,
+            "producer",
+            {"id": pid, "in": "00:00:00.000", "out": frames_to_tc(dur_f - 1, fps)},
+        )
+        add_prop(prod, "length", dur_f)
+        add_prop(prod, "eof", "pause")
+        add_prop(prod, "resource", "")
+        add_prop(prod, "mlt_service", "kdenlivetitle")
+        add_prop(prod, "kdenlive:clipname", f"Punch: {pline.get('text', '')}")
+        add_prop(prod, "kdenlive:clip_type", "2")
+        add_prop(prod, "kdenlive:id", str(k_id))
+        add_prop(prod, "kdenlive:folderid", "-1")
+        add_prop(
+            prod,
+            "xmldata",
+            make_punchline_title_xml(
+                str(pline.get("text", "")),
+                width,
+                height,
+                dur_f,
+                palette,
+                dim_bg=bool(pline.get("dim_bg", True)),
+            ),
+        )
+        bin_items.append(pid)
+        v4_placements.append({"pid": pid, "k_id": str(k_id), "at": float(pline.get("at", 0.0)), "dur_f": dur_f})
 
     for idx, co in enumerate(callouts):
         dur_s = float(co.get("duration", 3.0))
@@ -694,9 +797,8 @@ def build_kdenlive_project(
             ),
         )
         bin_items.append(pid)
-        title_placements.append({"pid": pid, "at": float(co.get("at", 0.0)), "dur_f": dur_f, "track": "V3"})
+        v3_placements.append({"pid": pid, "k_id": str(k_id), "at": float(co.get("at", 0.0)), "dur_f": dur_f})
 
-    # Per-clip chains for V2 (video) and A1 (audio) so effects/filters never collide
     v_chains: list[tuple[str, str, str]] = []
     a_chains: list[tuple[str, str, str]] = []
     for idx, seg in enumerate(segments):
@@ -719,7 +821,6 @@ def build_kdenlive_project(
         add_prop(vc, "set.test_image", "0")
         add_prop(vc, "kdenlive:id", str(main_k_id))
 
-        # Apply smooth qtblend zoom/framing filter
         rect_kf = build_qtblend_rect_keyframes(
             in_f,
             out_f,
@@ -758,13 +859,11 @@ def build_kdenlive_project(
             add_prop(ac, "kdenlive:id", str(main_k_id))
             a_chains.append((ac_id, in_tc, out_tc))
 
-    # Build 7 tracks: A3(Music), A2(SFX), A1(Voice), V1(Backdrop), V2(Screen), V3(Callouts), V4(Titles)
     def make_empty_playlist(pid: str) -> ET.Element:
         return ET.SubElement(mlt, "playlist", {"id": pid})
 
-    # Track 0: A3 Music
     pl_a3 = make_empty_playlist("playlist_a3")
-    pl_a3_b = make_empty_playlist("playlist_a3_b")
+    make_empty_playlist("playlist_a3_b")
     if music_k_id is not None:
         base_db = float(music_cfg.get("base_db", -16.0))
         duck_db = float(music_cfg.get("ducked_db", -27.0))
@@ -774,7 +873,6 @@ def build_kdenlive_project(
             {"producer": "chain_music_bin", "in": "00:00:00.000", "out": total_out_tc},
         )
         add_prop(me, "kdenlive:id", str(music_k_id))
-        # Duck music during active speech segments
         kf_vol: list[str] = [f"0={base_db:.1f}"]
         ramp_f = max(4, sec_to_frames(0.25, fps))
         for seg in segments:
@@ -799,9 +897,8 @@ def build_kdenlive_project(
     ET.SubElement(tr_a3, "track", {"hide": "video", "producer": "playlist_a3"})
     ET.SubElement(tr_a3, "track", {"hide": "video", "producer": "playlist_a3_b"})
 
-    # Track 1: A2 SFX
     pl_a2 = make_empty_playlist("playlist_a2")
-    pl_a2_b = make_empty_playlist("playlist_a2_b")
+    make_empty_playlist("playlist_a2_b")
     sfx_events: list[tuple[float, str]] = []
     for z in zooms:
         if z.get("sfx") and z["sfx"] in sfx_map:
@@ -809,6 +906,9 @@ def build_kdenlive_project(
     for c_item in chapters:
         if c_item.get("sfx") and c_item["sfx"] in sfx_map:
             sfx_events.append((float(c_item["at"]), str(c_item["sfx"])))
+    for p_item in punchlines:
+        if p_item.get("sfx") and p_item["sfx"] in sfx_map:
+            sfx_events.append((float(p_item["at"]), str(p_item["sfx"])))
     sfx_cursor_f = 0
     for at_s, key in sorted(sfx_events, key=lambda x: x[0]):
         at_f = sec_to_frames(at_s, fps)
@@ -829,9 +929,8 @@ def build_kdenlive_project(
     ET.SubElement(tr_a2, "track", {"hide": "video", "producer": "playlist_a2"})
     ET.SubElement(tr_a2, "track", {"hide": "video", "producer": "playlist_a2_b"})
 
-    # Track 2: A1 Voice
     pl_a1 = make_empty_playlist("playlist_a1")
-    pl_a1_b = make_empty_playlist("playlist_a1_b")
+    make_empty_playlist("playlist_a1_b")
     for ac_id, in_tc, out_tc in a_chains:
         e = ET.SubElement(pl_a1, "entry", {"producer": ac_id, "in": in_tc, "out": out_tc})
         add_prop(e, "kdenlive:id", str(main_k_id))
@@ -851,9 +950,8 @@ def build_kdenlive_project(
         add_prop(vf_a1, "mlt_service", "volume")
         add_prop(vf_a1, "kdenlive_id", "volume")
 
-    # Track 3: V1 Backdrop
     pl_v1 = make_empty_playlist("playlist_v1")
-    pl_v1_b = make_empty_playlist("playlist_v1_b")
+    make_empty_playlist("playlist_v1_b")
     e_bg = ET.SubElement(pl_v1, "entry", {"producer": "producer_backdrop", "in": "00:00:00.000", "out": total_out_tc})
     add_prop(e_bg, "kdenlive:id", str(bg_k_id))
 
@@ -863,9 +961,8 @@ def build_kdenlive_project(
     ET.SubElement(tr_v1, "track", {"hide": "audio", "producer": "playlist_v1"})
     ET.SubElement(tr_v1, "track", {"hide": "audio", "producer": "playlist_v1_b"})
 
-    # Track 4: V2 Screen Recording
     pl_v2 = make_empty_playlist("playlist_v2")
-    pl_v2_b = make_empty_playlist("playlist_v2_b")
+    make_empty_playlist("playlist_v2_b")
     for vc_id, in_tc, out_tc in v_chains:
         e = ET.SubElement(pl_v2, "entry", {"producer": vc_id, "in": in_tc, "out": out_tc})
         add_prop(e, "kdenlive:id", str(main_k_id))
@@ -876,21 +973,16 @@ def build_kdenlive_project(
     ET.SubElement(tr_v2, "track", {"hide": "audio", "producer": "playlist_v2"})
     ET.SubElement(tr_v2, "track", {"hide": "audio", "producer": "playlist_v2_b"})
 
-    # Helper to populate overlay/title tracks (V3 Callouts, V4 Titles)
-    def populate_title_playlist(pl: ET.Element, track_tag: str) -> None:
-        items = sorted(
-            [t for t in title_placements if t["track"] == track_tag],
-            key=lambda x: x["at"],
-        )
+    def populate_overlay_playlist(pl: ET.Element, items: list[dict[str, Any]]) -> None:
         cur_f = 0
-        for item in items:
+        for item in sorted(items, key=lambda x: x["at"]):
             start_f = sec_to_frames(item["at"], fps)
             if start_f < cur_f:
                 start_f = cur_f
             if start_f > cur_f:
                 ET.SubElement(pl, "blank", {"length": frames_to_tc(start_f - cur_f, fps)})
             dur_f = int(item["dur_f"])
-            ET.SubElement(
+            entry = ET.SubElement(
                 pl,
                 "entry",
                 {
@@ -899,29 +991,27 @@ def build_kdenlive_project(
                     "out": frames_to_tc(dur_f - 1, fps),
                 },
             )
+            add_prop(entry, "kdenlive:id", item["k_id"])
             cur_f = start_f + dur_f
 
-    # Track 5: V3 Callouts
     pl_v3 = make_empty_playlist("playlist_v3")
-    pl_v3_b = make_empty_playlist("playlist_v3_b")
-    populate_title_playlist(pl_v3, "V3")
+    make_empty_playlist("playlist_v3_b")
+    populate_overlay_playlist(pl_v3, v3_placements)
     tr_v3 = ET.SubElement(mlt, "tractor", {"id": "tractor_v3", "in": "00:00:00.000", "out": total_out_tc})
     add_prop(tr_v3, "kdenlive:track_name", "V3 Callouts")
     add_prop(tr_v3, "kdenlive:trackheight", "56")
     ET.SubElement(tr_v3, "track", {"hide": "audio", "producer": "playlist_v3"})
     ET.SubElement(tr_v3, "track", {"hide": "audio", "producer": "playlist_v3_b"})
 
-    # Track 6: V4 Titles
     pl_v4 = make_empty_playlist("playlist_v4")
-    pl_v4_b = make_empty_playlist("playlist_v4_b")
-    populate_title_playlist(pl_v4, "V4")
+    make_empty_playlist("playlist_v4_b")
+    populate_overlay_playlist(pl_v4, v4_placements)
     tr_v4 = ET.SubElement(mlt, "tractor", {"id": "tractor_v4", "in": "00:00:00.000", "out": total_out_tc})
     add_prop(tr_v4, "kdenlive:track_name", "V4 Titles")
     add_prop(tr_v4, "kdenlive:trackheight", "56")
     ET.SubElement(tr_v4, "track", {"hide": "audio", "producer": "playlist_v4"})
     ET.SubElement(tr_v4, "track", {"hide": "audio", "producer": "playlist_v4_b"})
 
-    # Guides (checkpoints & chapters)
     guides: list[dict[str, Any]] = []
     for cp in ctx.get("checkpoints", []):
         ct = cp.get("clean_t")
@@ -939,7 +1029,6 @@ def build_kdenlive_project(
         })
     guides_json = json.dumps(guides, ensure_ascii=False)
 
-    # Sequence Tractor
     seq_tr = ET.SubElement(
         mlt,
         "tractor",
@@ -958,7 +1047,6 @@ def build_kdenlive_project(
     for tid in track_ids:
         ET.SubElement(seq_tr, "track", {"producer": tid})
 
-    # Audio mix transitions (tracks 1, 2, 3)
     for b_idx in (1, 2, 3):
         tr_mix = ET.SubElement(seq_tr, "transition", {"id": f"transition_mix_{b_idx}"})
         add_prop(tr_mix, "a_track", "0")
@@ -970,7 +1058,6 @@ def build_kdenlive_project(
         add_prop(tr_mix, "accepts_blanks", "1")
         add_prop(tr_mix, "sum", "1")
 
-    # Video qtblend compositing transitions (tracks 4, 5, 6, 7)
     for b_idx in (4, 5, 6, 7):
         tr_blend = ET.SubElement(seq_tr, "transition", {"id": f"transition_qtblend_{b_idx}"})
         add_prop(tr_blend, "a_track", "0")
@@ -983,10 +1070,8 @@ def build_kdenlive_project(
         add_prop(tr_blend, "internal_added", "237")
         add_prop(tr_blend, "always_active", "1")
 
-    # Subtitle SRT alongside the .kdenlive file
     shifted_subs = filter_and_shift_transcript(
         ctx.get("transcript", []),
-        ctx.get("segments", []),
         segments,
     )
     if plan.get("enable_subtitles", True) and shifted_subs:
@@ -1023,7 +1108,6 @@ def build_kdenlive_project(
             {"file": str(kdenlive_srt.resolve()), "id": 0, "name": "Subtitles"}
         ]))
 
-    # main_bin playlist
     main_bin = ET.SubElement(mlt, "playlist", {"id": "main_bin"})
     add_prop(main_bin, "kdenlive:docproperties.decimalPoint", ".")
     add_prop(main_bin, "kdenlive:docproperties.documentid", doc_id)
@@ -1038,7 +1122,6 @@ def build_kdenlive_project(
         ET.SubElement(main_bin, "entry", {"producer": item_id, "in": "00:00:00.000", "out": total_out_tc})
     ET.SubElement(main_bin, "entry", {"producer": seq_uuid, "in": "00:00:00.000", "out": total_out_tc})
 
-    # Project tractor
     proj_tr = ET.SubElement(mlt, "tractor", {"id": "tractor_project", "in": "00:00:00.000", "out": total_out_tc})
     add_prop(proj_tr, "kdenlive:projectTractor", "1")
     ET.SubElement(proj_tr, "track", {"producer": seq_uuid, "in": "00:00:00.000", "out": total_out_tc})
