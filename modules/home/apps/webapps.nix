@@ -178,6 +178,14 @@ let
       categories = [ "AudioVideo" "Network" ];
     };
 
+    nomie = {
+      name = "Nomie";
+      genericName = "Health & Symptom Tracker";
+      comment = "Offline quantified self and symptom correlation tracker";
+      url = "https://v6.nomie.app";
+      categories = [ "Utility" "Office" ];
+    };
+
     control4free = {
       name = "Control4Free";
       genericName = "PS4 Virtual DualShock";
