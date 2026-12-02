@@ -99,7 +99,14 @@ def get_omniroute_token() -> str:
             k, v = line.split("=", 1)
             k = k.strip()
             v = v.strip().strip('"').strip("'")
-            if k in ("MANAGEMENT_TOKEN", "OMNIROUTE_MANAGE_KEY", "OMNIROUTE_API_KEY", "API_KEY") and v:
+            if k in (
+                "MANAGEMENT_TOKEN",
+                "OMNIROUTE_MANAGEMENT_TOKEN",
+                "OMNIROUTE_MANAGE_KEY",
+                "ADMIN_TOKEN",
+                "OMNIROUTE_API_KEY",
+                "API_KEY",
+            ) and v:
                 return v
     return ""
 
@@ -292,7 +299,17 @@ def main() -> int:
         ]
 
     or_backups = match_ranked(all_models, ("openrouter/", "open_router/"), OPENROUTER_BACKUP_PATTERNS, limit=3)
+    if not or_backups and ("openrouter" in connected or "open_router" in connected):
+        or_backups = [
+            "openrouter/google/gemini-2.5-pro",
+            "openrouter/google/gemini-2.5-flash",
+        ]
+
     nv_backups = match_ranked(all_models, ("nvidia/", "nvidia_nim/"), NVIDIA_BACKUP_PATTERNS, limit=3)
+    if not nv_backups and ("nvidia" in connected or "nvidia_nim" in connected):
+        nv_backups = [
+            "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
+        ]
 
     best_chain: list[str] = []
     for m in gemini_best_models + or_backups + nv_backups:

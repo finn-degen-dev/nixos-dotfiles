@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 
+HASH_PREFIX = "v2:"
+
 PROVIDER_RULES: list[tuple[str, list[re.Pattern[str]]]] = [
     (
         "gemini",
@@ -108,6 +110,8 @@ def parse_env_file(path: Path) -> dict[str, str]:
         v = v.strip()
         if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
             v = v[1:-1]
+        elif " #" in v:
+            v = v.split(" #", 1)[0].strip()
         if k and v:
             env_map[k] = v
     return env_map
@@ -116,8 +120,8 @@ def parse_env_file(path: Path) -> dict[str, str]:
 def split_keys(raw_val: str) -> list[str]:
     out: list[str] = []
     for part in re.split(r"[,\s;]+", raw_val.strip()):
-        token = part.strip()
-        if token:
+        token = part.strip().strip("[]").strip('"').strip("'").strip()
+        if token and not token.startswith("#"):
             out.append(token)
     return out
 
@@ -145,7 +149,14 @@ def get_omniroute_token() -> str:
     env_file = Path(os.environ.get("DATA_DIR") or (Path.home() / ".omniroute")) / ".env"
     if env_file.is_file():
         vals = parse_env_file(env_file)
-        for key in ("MANAGEMENT_TOKEN", "OMNIROUTE_MANAGE_KEY", "OMNIROUTE_API_KEY", "API_KEY"):
+        for key in (
+            "MANAGEMENT_TOKEN",
+            "OMNIROUTE_MANAGEMENT_TOKEN",
+            "OMNIROUTE_MANAGE_KEY",
+            "ADMIN_TOKEN",
+            "OMNIROUTE_API_KEY",
+            "API_KEY",
+        ):
             if vals.get(key):
                 return vals[key]
     return ""
@@ -268,6 +279,72 @@ def activate_sops_connections(port: int, names: set[str]) -> None:
             pass
 
 
+def test_via_server(port: int, token: str, cid: str) -> tuple[bool, str]:
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/providers/{cid}/test",
+        data=b"{}",
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+            if payload.get("valid") is True:
+                return True, "ok"
+            return False, str(payload.get("error") or payload.get("message") or payload)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="ignore")
+        if exc.code in (401, 403):
+            return False, "__auth__"
+        try:
+            payload = json.loads(raw)
+            return False, str(payload.get("error") or payload.get("message") or f"HTTP {exc.code}")
+        except Exception:
+            return False, f"HTTP {exc.code}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def test_connections(port: int, sops_names: set[str], key_lengths: dict[str, int]) -> None:
+    print("Testing configured OmniRoute provider connections via server...")
+    token = get_omniroute_token()
+    conns = [c for c in list_connections() if str(c.get("name") or "") in sops_names]
+    if not conns:
+        print("No SOPS connections found to test.")
+        return
+
+    for conn in sorted(conns, key=lambda c: str(c.get("name") or "")):
+        cid = str(conn.get("id") or "")
+        cname = str(conn.get("name") or "")
+        prov = str(conn.get("provider") or conn.get("providerId") or "")
+        if cid:
+            ok, msg = test_via_server(port, token, cid)
+            if msg == "__auth__":
+                res = subprocess.run(
+                    ["omniroute", "providers", "test", cid, "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                parsed = extract_json(res.stdout)
+                if isinstance(parsed, dict) and parsed.get("valid") is True:
+                    ok, msg = True, "ok"
+                else:
+                    ok = res.returncode == 0
+                    msg = str((parsed or {}).get("error") or (res.stderr or res.stdout or "").strip() or "test failed")
+        else:
+            ok, msg = False, "missing connection id"
+
+        if ok:
+            print(f"  PASS {cname} ({prov})")
+        else:
+            klen = key_lengths.get(cname, 0)
+            print(f"  FAIL {cname} ({prov}, key_len={klen}): {msg}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sync SOPS API keys into OmniRoute")
     parser.add_argument("env_file", help="Path to SOPS-decrypted .env file")
@@ -275,7 +352,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=20128, help="OmniRoute port")
     parser.add_argument("--if-changed", action="store_true", help="Skip if SOPS hash unchanged and active sops-* connections exist")
     parser.add_argument("--replace", action="store_true", help="Remove existing sops-* connections before importing")
-    parser.add_argument("--no-test", action="store_true", help="Skip running omniroute providers test-all")
+    parser.add_argument("--no-test", action="store_true", help="Skip testing connections after sync")
     args = parser.parse_args()
 
     env_path = Path(args.env_file)
@@ -288,7 +365,7 @@ def main() -> int:
         return 0
 
     raw_bytes = env_path.read_bytes()
-    cur_hash = hashlib.sha256(raw_bytes).hexdigest()
+    cur_hash = HASH_PREFIX + hashlib.sha256(raw_bytes).hexdigest()
     prev_hash = hash_file.read_text(encoding="utf-8").strip() if hash_file.is_file() else ""
 
     env_map = parse_env_file(env_path)
@@ -297,11 +374,13 @@ def main() -> int:
         print(f"Warning: No provider API keys found in {env_path}.")
         return 0
 
-    expected_names = {
-        f"sops-{provider}-{idx}"
-        for provider, keys in provider_keys.items()
-        for idx, _ in enumerate(keys, start=1)
-    }
+    expected_names: set[str] = set()
+    key_lengths: dict[str, int] = {}
+    for provider, keys in provider_keys.items():
+        for idx, key_val in enumerate(keys, start=1):
+            cname = f"sops-{provider}-{idx}"
+            expected_names.add(cname)
+            key_lengths[cname] = len(key_val)
 
     existing = list_connections()
     existing_sops = [c for c in existing if str(c.get("name") or "").startswith("sops-")]
@@ -354,7 +433,7 @@ def main() -> int:
                 check=False,
             )
             if res.returncode == 0:
-                print(f"  + Added {conn_name} ({provider})")
+                print(f"  + Added {conn_name} ({provider}, len={len(key_val)})")
                 added += 1
             else:
                 err = (res.stderr or res.stdout or "").strip()
@@ -367,8 +446,7 @@ def main() -> int:
         print("All SOPS provider keys are active and synced in OmniRoute.")
 
     if not args.no_test:
-        print("Testing configured OmniRoute provider connections...")
-        subprocess.run(["omniroute", "providers", "test-all"], check=False)
+        test_connections(args.port, expected_names, key_lengths)
 
     return 0
 

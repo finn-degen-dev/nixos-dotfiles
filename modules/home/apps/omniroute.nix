@@ -10,7 +10,8 @@ let
     NPM_GLOBAL="$OMNIROUTE_DIR/.npm-global"
     PID_FILE="$OMNIROUTE_DIR/omniroute.pid"
     LOG_FILE="$OMNIROUTE_DIR/omniroute.log"
-    mkdir -p "$OMNIROUTE_DIR" "$HOME/.config/omniroute"
+    export DATA_DIR="$HOME/.omniroute"
+    mkdir -p "$OMNIROUTE_DIR" "$DATA_DIR" "$HOME/.config/omniroute"
 
     export NPM_CONFIG_PREFIX="$NPM_GLOBAL"
     export PATH="$NPM_GLOBAL/bin:${lib.makeBinPath [ pkgs.nodejs pkgs.python3 pkgs.gcc pkgs.gnumake pkgs.curl pkgs.procps pkgs.gawk pkgs.coreutils ]}:$PATH"
@@ -145,6 +146,14 @@ sys.exit(1)
     ${omnirouteCommon}
 
     ensure_installed
+
+    for arg in "$@"; do
+      if [ "$arg" = "--replace" ]; then
+        stop_server
+        break
+      fi
+    done
+
     ensure_server_running
 
     ENV_FILE="${sopsEnvPath}"
