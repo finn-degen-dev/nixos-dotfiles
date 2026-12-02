@@ -30,7 +30,7 @@
     ./modules/home/apps/misc.nix
     ./modules/home/apps/cad.nix
     ./modules/home/apps/media.nix
-    ./modules/home/apps/free-claude-code.nix
+    ./modules/home/apps/omniroute.nix
     ./modules/home/apps/todo.nix
     ./modules/home/apps/pkgripper/pkgripper.nix
     ./modules/home/apps/flatpak-auto-update.nix

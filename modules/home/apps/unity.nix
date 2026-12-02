@@ -157,8 +157,8 @@ let
 
       mkdir -p "$PARENT_DIR"
 
-      if [ -d "$HOME/.local/share/free-claude-code/.npm-global/bin" ]; then
-        export PATH="$HOME/.local/share/free-claude-code/.npm-global/bin:$PATH"
+      if [ -d "$HOME/.local/share/omniroute/.npm-global/bin" ]; then
+        export PATH="$HOME/.local/share/omniroute/.npm-global/bin:$PATH"
       fi
 
       unity --version
@@ -176,7 +176,7 @@ let
       if command -v claude >/dev/null 2>&1; then
         unity setup claude || true
       else
-        echo "Note: 'claude' is not on PATH yet. Run 'claude-free' once, then run 'unity setup claude' (or use /plugin inside Claude)."
+        echo "Note: 'claude' is not on PATH yet. Run 'claude-omni' once, then run 'unity setup claude' (or use /plugin inside Claude)."
         unity skill install claude-code --skill unity-cli || true
       fi
 
@@ -212,7 +212,7 @@ EOF
         echo "Next steps:"
         echo "  cd \"$PROJECT_DIR\""
         echo "  nvidia-offload unity open . --until-ready"
-        echo "  claude-free"
+        echo "  claude-omni"
       fi
     '';
   };
