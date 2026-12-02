@@ -6,8 +6,11 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +79,20 @@ def natural_key(text: str) -> list[Any]:
     return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", text)]
 
 
+def extract_json(raw: str) -> Any:
+    if not raw or not raw.strip():
+        return None
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(raw):
+        if ch in "{[":
+            try:
+                obj, _ = decoder.raw_decode(raw[idx:])
+                return obj
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
 def parse_env_file(path: Path) -> dict[str, str]:
     env_map: dict[str, str] = {}
     for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -124,6 +141,20 @@ def collect_provider_keys(env_map: dict[str, str]) -> dict[str, list[str]]:
     return collected
 
 
+def get_omniroute_token() -> str:
+    env_file = Path(os.environ.get("DATA_DIR") or (Path.home() / ".omniroute")) / ".env"
+    if env_file.is_file():
+        vals = parse_env_file(env_file)
+        for key in ("MANAGEMENT_TOKEN", "OMNIROUTE_MANAGE_KEY", "OMNIROUTE_API_KEY", "API_KEY"):
+            if vals.get(key):
+                return vals[key]
+    return ""
+
+
+def get_db_path() -> Path:
+    return Path(os.environ.get("DATA_DIR") or (Path.home() / ".omniroute")) / "storage.sqlite"
+
+
 def list_connections() -> list[dict[str, Any]]:
     res = subprocess.run(
         ["omniroute", "providers", "list", "--json"],
@@ -131,27 +162,118 @@ def list_connections() -> list[dict[str, Any]]:
         text=True,
         check=False,
     )
-    if res.returncode != 0 or not res.stdout.strip():
-        return []
-    try:
-        payload = json.loads(res.stdout)
-    except json.JSONDecodeError:
-        return []
-    if isinstance(payload, list):
-        return [x for x in payload if isinstance(x, dict)]
-    if isinstance(payload, dict):
-        for key in ("connections", "providers", "data", "items"):
-            val = payload.get(key)
-            if isinstance(val, list):
-                return [x for x in val if isinstance(x, dict)]
+    if res.returncode == 0:
+        payload = extract_json(res.stdout)
+        if isinstance(payload, list):
+            return [x for x in payload if isinstance(x, dict)]
+        if isinstance(payload, dict):
+            for key in ("connections", "providers", "data", "items"):
+                val = payload.get(key)
+                if isinstance(val, list):
+                    return [x for x in val if isinstance(x, dict)]
+
+    db_path = get_db_path()
+    if db_path.is_file():
+        try:
+            with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute("SELECT * FROM provider_connections").fetchall()
+                return [dict(r) for r in rows]
+        except Exception:
+            pass
     return []
+
+
+def connection_is_active(conn: dict[str, Any]) -> bool:
+    if "isActive" in conn:
+        return bool(conn["isActive"])
+    if "is_active" in conn:
+        return bool(conn["is_active"])
+    return True
+
+
+def remove_connection(conn: dict[str, Any]) -> None:
+    cid = str(conn.get("id") or "")
+    cname = str(conn.get("name") or "")
+    for target in (cid, cname):
+        if not target:
+            continue
+        res = subprocess.run(
+            ["omniroute", "providers", "remove", target, "--yes"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if res.returncode == 0:
+            return
+
+    db_path = get_db_path()
+    if cid and db_path.is_file():
+        try:
+            with sqlite3.connect(str(db_path), timeout=5.0) as db:
+                db.execute("DELETE FROM provider_connections WHERE id = ?", (cid,))
+                db.commit()
+        except Exception:
+            pass
+
+
+def activate_sops_connections(port: int, names: set[str]) -> None:
+    if not names:
+        return
+    token = get_omniroute_token()
+    conns = [c for c in list_connections() if str(c.get("name") or "") in names]
+
+    for conn in conns:
+        if connection_is_active(conn):
+            continue
+        cid = str(conn.get("id") or "")
+        cname = str(conn.get("name") or "")
+
+        subprocess.run(
+            ["omniroute", "providers", "edit", cid or cname, "--active"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+        if cid and token:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/providers/{cid}",
+                data=json.dumps({"isActive": True}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {token}",
+                },
+                method="PATCH",
+            )
+            try:
+                urllib.request.urlopen(req, timeout=5).close()
+            except Exception:
+                pass
+
+    db_path = get_db_path()
+    if db_path.is_file():
+        try:
+            with sqlite3.connect(str(db_path), timeout=5.0) as db:
+                cols = {row[1] for row in db.execute("PRAGMA table_info(provider_connections)").fetchall()}
+                if "is_active" in cols and "name" in cols:
+                    placeholders = ",".join("?" for _ in names)
+                    db.execute(
+                        f"UPDATE provider_connections SET is_active = 1 "
+                        f"WHERE name IN ({placeholders}) AND (is_active IS NULL OR is_active != 1)",
+                        tuple(names),
+                    )
+                    db.commit()
+        except Exception:
+            pass
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sync SOPS API keys into OmniRoute")
     parser.add_argument("env_file", help="Path to SOPS-decrypted .env file")
     parser.add_argument("state_dir", help="OmniRoute state directory")
-    parser.add_argument("--if-changed", action="store_true", help="Skip if SOPS hash unchanged and sops-* connections exist")
+    parser.add_argument("--port", type=int, default=20128, help="OmniRoute port")
+    parser.add_argument("--if-changed", action="store_true", help="Skip if SOPS hash unchanged and active sops-* connections exist")
     parser.add_argument("--replace", action="store_true", help="Remove existing sops-* connections before importing")
     parser.add_argument("--no-test", action="store_true", help="Skip running omniroute providers test-all")
     args = parser.parse_args()
@@ -169,33 +291,39 @@ def main() -> int:
     cur_hash = hashlib.sha256(raw_bytes).hexdigest()
     prev_hash = hash_file.read_text(encoding="utf-8").strip() if hash_file.is_file() else ""
 
-    existing = list_connections()
-    existing_sops = [
-        c for c in existing
-        if str(c.get("name") or "").startswith("sops-")
-    ]
-
-    if args.if_changed and not args.replace and cur_hash == prev_hash and existing_sops:
-        return 0
-
     env_map = parse_env_file(env_path)
     provider_keys = collect_provider_keys(env_map)
     if not provider_keys:
         print(f"Warning: No provider API keys found in {env_path}.")
         return 0
 
-    should_replace = args.replace or (cur_hash != prev_hash and bool(existing_sops))
+    expected_names = {
+        f"sops-{provider}-{idx}"
+        for provider, keys in provider_keys.items()
+        for idx, _ in enumerate(keys, start=1)
+    }
+
+    existing = list_connections()
+    existing_sops = [c for c in existing if str(c.get("name") or "").startswith("sops-")]
+    existing_sops_names = [str(c.get("name") or "") for c in existing_sops]
+    has_duplicates = len(existing_sops_names) != len(set(existing_sops_names))
+    has_inactive = any(not connection_is_active(c) for c in existing_sops)
+
+    if (
+        args.if_changed
+        and not args.replace
+        and cur_hash == prev_hash
+        and set(existing_sops_names) == expected_names
+        and not has_duplicates
+        and not has_inactive
+    ):
+        return 0
+
+    should_replace = args.replace or has_duplicates or (cur_hash != prev_hash and bool(existing_sops))
     if should_replace and existing_sops:
         print(f"Refreshing {len(existing_sops)} SOPS provider connection(s)...")
         for conn in existing_sops:
-            target = str(conn.get("id") or conn.get("name") or "")
-            if target:
-                subprocess.run(
-                    ["omniroute", "providers", "remove", target, "--yes"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                )
+            remove_connection(conn)
         existing = list_connections()
 
     existing_names = {str(c.get("name") or "") for c in existing}
@@ -232,10 +360,11 @@ def main() -> int:
                 err = (res.stderr or res.stdout or "").strip()
                 print(f"  ! Failed to add {conn_name} ({provider}): {err}", file=sys.stderr)
 
+    activate_sops_connections(args.port, expected_names)
     hash_file.write_text(cur_hash + "\n", encoding="utf-8")
 
     if added == 0 and not should_replace:
-        print("All SOPS provider keys are already synced in OmniRoute.")
+        print("All SOPS provider keys are active and synced in OmniRoute.")
 
     if not args.no_test:
         print("Testing configured OmniRoute provider connections...")

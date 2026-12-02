@@ -30,7 +30,39 @@ let
     }
 
     server_healthy() {
-      ${pkgs.curl}/bin/curl -fsS --max-time 2 --noproxy '*' "$HEALTH_URL" >/dev/null 2>&1
+      local code
+      code="$(${pkgs.curl}/bin/curl -sS -o /dev/null -w '%{http_code}' --max-time 2 --noproxy '*' "$HEALTH_URL" 2>/dev/null || true)"
+      case "$code" in
+        200|401|403) return 0 ;;
+        *) return 1 ;;
+      esac
+    }
+
+    has_combo() {
+      local target="$1"
+      ${pkgs.python3}/bin/python3 -c '
+import json, subprocess, sys
+target = sys.argv[1]
+for cmd in (["omniroute", "combo", "list", "--json"], ["omniroute", "combos", "list", "--json"], ["omniroute", "combo", "list"]):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    out = res.stdout or ""
+    if res.returncode != 0:
+        continue
+    idx_obj = out.find("{")
+    idx_arr = out.find("[")
+    starts = [i for i in (idx_obj, idx_arr) if i != -1]
+    if starts:
+        try:
+            data = json.JSONDecoder().raw_decode(out[min(starts):])[0]
+            items = data if isinstance(data, list) else (data.get("combos") or data.get("data") or data.get("items") or [])
+            if any(isinstance(c, dict) and c.get("name") == target and c.get("models") for c in items):
+                sys.exit(0)
+        except Exception:
+            pass
+    if target in out:
+        sys.exit(0)
+sys.exit(1)
+' "$target"
     }
 
     stop_server() {
@@ -120,7 +152,7 @@ let
       ENV_FILE="$HOME/.fcc/.env"
     fi
 
-    exec ${pkgs.python3}/bin/python3 ${./omniroute/sync_keys.py} "$ENV_FILE" "$OMNIROUTE_DIR" "$@"
+    exec ${pkgs.python3}/bin/python3 ${./omniroute/sync_keys.py} "$ENV_FILE" "$OMNIROUTE_DIR" --port "$OMNIROUTE_PORT" "$@"
   '';
 
   omniroute-best-setup = pkgs.writeShellScriptBin "omniroute-best-setup" ''
@@ -212,12 +244,12 @@ if os.path.exists(path):
       "${omniroute-sync-keys}/bin/omniroute-sync-keys" --if-changed --no-test
     fi
 
-    if [ "$FORCE_SETUP" -eq 1 ] || ! "$NPM_GLOBAL/bin/omniroute" combos list 2>/dev/null | ${pkgs.gnugrep}/bin/grep -q "gemini-best"; then
+    if [ "$FORCE_SETUP" -eq 1 ] || ! has_combo "gemini-best"; then
       "${omniroute-best-setup}/bin/omniroute-best-setup" || true
     fi
 
     if [ -z "$TARGET_MODEL" ]; then
-      if "$NPM_GLOBAL/bin/omniroute" combos list 2>/dev/null | ${pkgs.gnugrep}/bin/grep -q "gemini-best"; then
+      if has_combo "gemini-best"; then
         TARGET_MODEL="gemini-best"
       else
         TARGET_MODEL="auto/coding"

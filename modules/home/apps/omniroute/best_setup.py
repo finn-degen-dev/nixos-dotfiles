@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 
@@ -73,9 +75,42 @@ NVIDIA_BACKUP_PATTERNS = [
 ]
 
 
-def http_json(url: str, method: str = "GET", body: dict[str, Any] | None = None) -> tuple[int, Any]:
+def extract_json(raw: str) -> Any:
+    if not raw or not raw.strip():
+        return None
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(raw):
+        if ch in "{[":
+            try:
+                obj, _ = decoder.raw_decode(raw[idx:])
+                return obj
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def get_omniroute_token() -> str:
+    env_file = Path(os.environ.get("DATA_DIR") or (Path.home() / ".omniroute")) / ".env"
+    if env_file.is_file():
+        for raw in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k in ("MANAGEMENT_TOKEN", "OMNIROUTE_MANAGE_KEY", "OMNIROUTE_API_KEY", "API_KEY") and v:
+                return v
+    return ""
+
+
+def http_json(url: str, method: str = "GET", body: dict[str, Any] | None = None, token: str = "") -> tuple[int, Any]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
+    headers: dict[str, str] = {}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -91,32 +126,28 @@ def http_json(url: str, method: str = "GET", body: dict[str, Any] | None = None)
         return 0, {"error": str(exc)}
 
 
-def fetch_models(port: int) -> list[str]:
-    status, payload = http_json(f"http://127.0.0.1:{port}/v1/models")
+def fetch_models(port: int, token: str) -> list[str]:
+    status, payload = http_json(f"http://127.0.0.1:{port}/v1/models", token=token)
     if status == 200 and isinstance(payload, dict) and isinstance(payload.get("data"), list):
         ids = [str(m["id"]) for m in payload["data"] if isinstance(m, dict) and m.get("id")]
         if ids:
             return ids
 
     res = subprocess.run(["omniroute", "models", "--json"], capture_output=True, text=True, check=False)
-    if res.returncode == 0 and res.stdout.strip():
-        try:
-            parsed = json.loads(res.stdout)
-            items = parsed.get("data", parsed) if isinstance(parsed, dict) else parsed
-            if isinstance(items, list):
-                return [str(m["id"]) for m in items if isinstance(m, dict) and m.get("id")]
-        except Exception:
-            pass
+    if res.returncode == 0:
+        parsed = extract_json(res.stdout)
+        items = parsed.get("data", parsed) if isinstance(parsed, dict) else parsed
+        if isinstance(items, list):
+            return [str(m["id"]) for m in items if isinstance(m, dict) and m.get("id")]
     return []
 
 
 def fetch_connected_providers() -> set[str]:
     res = subprocess.run(["omniroute", "providers", "list", "--json"], capture_output=True, text=True, check=False)
-    if res.returncode != 0 or not res.stdout.strip():
+    if res.returncode != 0:
         return set()
-    try:
-        payload = json.loads(res.stdout)
-    except Exception:
+    payload = extract_json(res.stdout)
+    if payload is None:
         return set()
     items = payload if isinstance(payload, list) else (
         payload.get("connections") or payload.get("providers") or payload.get("data") or []
@@ -128,6 +159,26 @@ def fetch_connected_providers() -> set[str]:
             if prov:
                 out.add(prov)
     return out
+
+
+def fetch_combos(port: int, token: str) -> list[dict[str, Any]]:
+    status, payload = http_json(f"http://127.0.0.1:{port}/api/combos", token=token)
+    if status == 200:
+        items = payload if isinstance(payload, list) else (payload.get("combos") or payload.get("data") or [])
+        if isinstance(items, list):
+            return [x for x in items if isinstance(x, dict)]
+
+    for cmd in (["omniroute", "combo", "list", "--json"], ["omniroute", "combos", "list", "--json"]):
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode == 0:
+            parsed = extract_json(res.stdout)
+            if isinstance(parsed, list):
+                return [x for x in parsed if isinstance(x, dict)]
+            if isinstance(parsed, dict):
+                items = parsed.get("combos") or parsed.get("data") or parsed.get("items") or []
+                if isinstance(items, list):
+                    return [x for x in items if isinstance(x, dict)]
+    return []
 
 
 def is_usable_model(model_id: str) -> bool:
@@ -152,19 +203,23 @@ def match_ranked(models: list[str], prefixes: tuple[str, ...], patterns: list[st
     return selected
 
 
-def delete_existing_combo(port: int, name: str) -> None:
-    status, payload = http_json(f"http://127.0.0.1:{port}/api/combos")
-    if status == 200:
-        combos = payload if isinstance(payload, list) else (payload.get("combos") or payload.get("data") or [])
-        for c in combos:
-            if isinstance(c, dict) and c.get("name") == name and c.get("id"):
-                http_json(f"http://127.0.0.1:{port}/api/combos/{c['id']}", method="DELETE")
+def delete_existing_combo(port: int, token: str, name: str) -> None:
+    for c in fetch_combos(port, token):
+        if c.get("name") == name and c.get("id"):
+            http_json(f"http://127.0.0.1:{port}/api/combos/{c['id']}", method="DELETE", token=token)
 
     subprocess.run(["omniroute", "combo", "delete", name, "--yes"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
-def upsert_combo(port: int, name: str, strategy: str, models: list[str]) -> bool:
-    delete_existing_combo(port, name)
+def combo_persisted(port: int, token: str, name: str) -> bool:
+    for c in fetch_combos(port, token):
+        if c.get("name") == name and c.get("models"):
+            return True
+    return False
+
+
+def upsert_combo(port: int, token: str, name: str, strategy: str, models: list[str]) -> bool:
+    delete_existing_combo(port, token, name)
 
     body = {
         "name": name,
@@ -173,32 +228,35 @@ def upsert_combo(port: int, name: str, strategy: str, models: list[str]) -> bool
         "models": [{"model": m} for m in models],
     }
 
-    status, _ = http_json(f"http://127.0.0.1:{port}/api/combos", method="POST", body=body)
-    if 200 <= status < 300:
+    status, _ = http_json(f"http://127.0.0.1:{port}/api/combos", method="POST", body=body, token=token)
+    if 200 <= status < 300 and combo_persisted(port, token, name):
         return True
 
-    res = subprocess.run(
+    subprocess.run(
         ["omniroute", "api", "combos", "post-api-combos", "--body", json.dumps(body)],
-        capture_output=True,
-        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         check=False,
     )
-    if res.returncode == 0:
+    if combo_persisted(port, token, name):
         return True
 
-    res2 = subprocess.run(
-        ["omniroute", "combo", "create", name, "--strategy", strategy, "--models", ",".join(models)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return res2.returncode == 0
+    for flag in ("--targets", "--models"):
+        res = subprocess.run(
+            ["omniroute", "combo", "create", name, "--strategy", strategy, flag, ",".join(models)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if res.returncode == 0 and combo_persisted(port, token, name):
+            return True
+    return False
 
 
 def switch_combo(name: str) -> None:
-    res = subprocess.run(["omniroute", "combos", "switch", name], capture_output=True, text=True, check=False)
+    res = subprocess.run(["omniroute", "combo", "switch", name], capture_output=True, text=True, check=False)
     if res.returncode != 0:
-        subprocess.run(["omniroute", "combo", "switch", name], capture_output=True, text=True, check=False)
+        subprocess.run(["omniroute", "combos", "switch", name], capture_output=True, text=True, check=False)
 
 
 def main() -> int:
@@ -212,7 +270,8 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    all_models = fetch_models(args.port)
+    token = get_omniroute_token()
+    all_models = fetch_models(args.port, token)
     connected = fetch_connected_providers()
 
     gemini_best_models = match_ranked(all_models, ("gemini/", "google/"), GEMINI_PRIORITY_PATTERNS, limit=6)
@@ -249,8 +308,8 @@ def main() -> int:
         print("No usable models found yet. Check 'omniroute providers list' and 'sops-edit'.", file=sys.stderr)
         return 1
 
-    ok_best = upsert_combo(args.port, "gemini-best", args.strategy, best_chain)
-    ok_fast = upsert_combo(args.port, "gemini-fast", "round-robin", fast_chain) if fast_chain else True
+    ok_best = upsert_combo(args.port, token, "gemini-best", args.strategy, best_chain)
+    ok_fast = upsert_combo(args.port, token, "gemini-fast", "round-robin", fast_chain) if fast_chain else True
 
     if ok_best:
         switch_combo("gemini-best")
