@@ -21,57 +21,57 @@ PROVIDER_RULES: list[tuple[str, list[re.Pattern[str]]]] = [
     (
         "gemini",
         [
-            re.compile(r"^(GEMINI|GOOGLE)_API_KEYS?$"),
-            re.compile(r"^(GEMINI|GOOGLE)_API_KEY_[A-Za-z0-9_]+$"),
+            re.compile(r"^(GEMINI|GOOGLE)_API_KEYS?$", re.I),
+            re.compile(r"^(GEMINI|GOOGLE)_API_KEY_[A-Za-z0-9_]+$", re.I),
         ],
     ),
     (
         "nvidia",
         [
-            re.compile(r"^NVIDIA(_NIM)?_(API_)?KEYS?$"),
-            re.compile(r"^NVIDIA(_NIM)?_(API_)?KEY_[A-Za-z0-9_]+$"),
+            re.compile(r"^NVIDIA(_NIM)?_(API_)?KEYS?$", re.I),
+            re.compile(r"^NVIDIA(_NIM)?_(API_)?KEY_[A-Za-z0-9_]+$", re.I),
         ],
     ),
     (
         "openrouter",
         [
-            re.compile(r"^OPEN_?ROUTER_API_KEYS?$"),
-            re.compile(r"^OPEN_?ROUTER_API_KEY_[A-Za-z0-9_]+$"),
+            re.compile(r"^OPEN_?ROUTER_API_KEYS?$", re.I),
+            re.compile(r"^OPEN_?ROUTER_API_KEY_[A-Za-z0-9_]+$", re.I),
         ],
     ),
     (
         "groq",
         [
-            re.compile(r"^GROQ_API_KEYS?$"),
-            re.compile(r"^GROQ_API_KEY_[A-Za-z0-9_]+$"),
+            re.compile(r"^GROQ_API_KEYS?$", re.I),
+            re.compile(r"^GROQ_API_KEY_[A-Za-z0-9_]+$", re.I),
         ],
     ),
     (
         "cerebras",
         [
-            re.compile(r"^CEREBRAS_API_KEYS?$"),
-            re.compile(r"^CEREBRAS_API_KEY_[A-Za-z0-9_]+$"),
+            re.compile(r"^CEREBRAS_API_KEYS?$", re.I),
+            re.compile(r"^CEREBRAS_API_KEY_[A-Za-z0-9_]+$", re.I),
         ],
     ),
     (
         "mistral",
         [
-            re.compile(r"^MISTRAL_API_KEYS?$"),
-            re.compile(r"^MISTRAL_API_KEY_[A-Za-z0-9_]+$"),
+            re.compile(r"^MISTRAL_API_KEYS?$", re.I),
+            re.compile(r"^MISTRAL_API_KEY_[A-Za-z0-9_]+$", re.I),
         ],
     ),
     (
         "openai",
         [
-            re.compile(r"^OPENAI_API_KEYS?$"),
-            re.compile(r"^OPENAI_API_KEY_[A-Za-z0-9_]+$"),
+            re.compile(r"^OPENAI_API_KEYS?$", re.I),
+            re.compile(r"^OPENAI_API_KEY_[A-Za-z0-9_]+$", re.I),
         ],
     ),
     (
         "anthropic",
         [
-            re.compile(r"^ANTHROPIC_API_KEYS?$"),
-            re.compile(r"^ANTHROPIC_API_KEY_[A-Za-z0-9_]+$"),
+            re.compile(r"^ANTHROPIC_API_KEYS?$", re.I),
+            re.compile(r"^ANTHROPIC_API_KEY_[A-Za-z0-9_]+$", re.I),
         ],
     ),
 ]
@@ -117,10 +117,44 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return env_map
 
 
+def clean_token(token: str) -> str:
+    token = token.strip()
+    while True:
+        prev = token
+        token = token.strip("[]()'\" \t\r\n")
+        if token.startswith('\\"') and token.endswith('\\"'):
+            token = token[2:-2]
+        if token.startswith("\\'") and token.endswith("\\'"):
+            token = token[2:-2]
+        if token.startswith('\\"'):
+            token = token[2:]
+        if token.endswith('\\"'):
+            token = token[:-2]
+        token = token.strip("[]()'\" \t\r\n")
+        if token == prev:
+            break
+    return token
+
+
 def split_keys(raw_val: str) -> list[str]:
+    raw_val = raw_val.strip()
+    try:
+        parsed = json.loads(raw_val)
+        if isinstance(parsed, str):
+            try:
+                parsed = json.loads(parsed)
+            except Exception:
+                pass
+        if isinstance(parsed, list):
+            return [clean_token(str(x)) for x in parsed if clean_token(str(x))]
+        if isinstance(parsed, str) and parsed.strip():
+            raw_val = parsed.strip()
+    except Exception:
+        pass
+
     out: list[str] = []
-    for part in re.split(r"[,\s;]+", raw_val.strip()):
-        token = part.strip().strip("[]").strip('"').strip("'").strip()
+    for part in re.split(r"[,\s;]+", raw_val):
+        token = clean_token(part)
         if token and not token.startswith("#"):
             out.append(token)
     return out

@@ -1,7 +1,7 @@
 { pkgs, config, lib, ... }:
 
 let
-  sopsEnvPath = config.sops.secrets."fcc_env".path;
+  sopsEnvPath = "${config.home.homeDirectory}/.config/omniroute/sops.env";
 
   omnirouteCommon = ''
     set -u
@@ -299,8 +299,19 @@ in
     "${config.home.homeDirectory}/.local/share/omniroute/.npm-global/bin"
   ];
 
-  sops.secrets."fcc_env" = {
+  sops.secrets."gemini_api_keys" = { };
+  sops.secrets."groq_api_keys" = { };
+  sops.secrets."nvidia_api_keys" = { };
+  sops.secrets."openrouter_api_keys" = { };
+
+  sops.templates."omniroute-env" = {
     path = "${config.home.homeDirectory}/.config/omniroute/sops.env";
+    content = ''
+      GEMINI_API_KEYS=${config.sops.placeholder."gemini_api_keys"}
+      GROQ_API_KEYS=${config.sops.placeholder."groq_api_keys"}
+      NVIDIA_API_KEYS=${config.sops.placeholder."nvidia_api_keys"}
+      OPENROUTER_API_KEYS=${config.sops.placeholder."openrouter_api_keys"}
+    '';
   };
 
   home.activation.cleanClaudeDeDeals = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
