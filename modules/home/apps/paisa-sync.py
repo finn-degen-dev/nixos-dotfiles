@@ -13,6 +13,7 @@ import sys
 import tempfile
 import tomllib
 import uuid
+from collections import Counter
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -61,14 +62,15 @@ currencies = ["EUR", "USD", "CNY", "DKK", "GBP", "PLN"]
 [trade_republic]
 enabled = false
 phone_no = ""
+since_date = ""
 
 [rules.expenses]
 "ALDI|REWE|NETTO|EDEKA|LIDL|EBL-NATURKOST|Meituan|Mcdonald|Vaffelbageren" = "Expenses:Food"
 "VAG Nuernberg|DB Vertrieb|ORIENT MASTER|Shanghai Metro|Beijing Rail|Biletomat|Sparkasse Nuernberg|Tankstelle|Total Service" = "Expenses:Transport"
-"ENTGELTABSCHLUSS|Kontoführung" = "Expenses:Fees:Sparkasse"
-"Wise Fee|Wise Conversion" = "Expenses:Fees:Wise"
+"ENTGELTABSCHLUSS|Entgeltabrechnung|Kontoführung" = "Expenses:Fees:Sparkasse"
+"Wise Fee|Wise Conversion|ACCRUAL_CHECKOUT|FEE-CARD" = "Expenses:Fees:Wise"
 "APPLE\\.COM|Apple\\.com|Racknerd|Digitalocean|Oracle" = "Expenses:Subscriptions"
-"Amazon|kleinanzeigen|Kleinanzeigen|Aliexpress|Taobao|Mingchuang|Watsons|Gumroad|MEDPAK" = "Expenses:Shopping"
+"Amazon|kleinanzeigen|Kleinanzeigen|Aliexpress|Taobao|Mingchuang|Watsons|Gumroad|MEDPAK|H\\+M" = "Expenses:Shopping"
 "Apotheke" = "Expenses:Health"
 
 [rules.income]
@@ -172,17 +174,71 @@ def clean_payee(text: str) -> str:
     return cleaned[:120] if cleaned else "Unknown"
 
 
-def collect_existing_ids() -> set[str]:
-    seen: set[str] = set()
-    pattern = re.compile(r";\s*id:\s*(\S+)")
-    for path in [PAISA_DIR / "main.ledger", PAISA_DIR / "manual.ledger", *(PAISA_DIR / "accounts").glob("*.ledger")]:
+def collect_existing_entries() -> tuple[set[str], Counter[tuple[str, str, str]]]:
+    seen_ids: set[str] = set()
+    legacy_counts: Counter[tuple[str, str, str]] = Counter()
+    id_pattern = re.compile(r";\s*id:\s*(\S+)")
+    header_pattern = re.compile(r"^(\d{4})[-/](\d{2})[-/](\d{2})\s+")
+    posting_pattern = re.compile(r"^\s+(.+?)\s+([+-]?\d+(?:\.\d+)?)\s+([A-Z]{3})(?:\s|$)")
+
+    paths = [PAISA_DIR / "main.ledger", PAISA_DIR / "manual.ledger", *(PAISA_DIR / "accounts").glob("*.ledger")]
+    for path in paths:
         if not path.exists():
             continue
+        cur_date: str | None = None
+        cur_has_id = False
+        cur_postings: list[tuple[str, str, str]] = []
+
+        def flush_tx() -> None:
+            if cur_date and not cur_has_id:
+                for item in cur_postings:
+                    legacy_counts[item] += 1
+
         for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            m = pattern.search(line)
-            if m:
-                seen.add(m.group(1))
-    return seen
+            m_hdr = header_pattern.match(line)
+            if m_hdr:
+                flush_tx()
+                cur_date = f"{m_hdr.group(1)}-{m_hdr.group(2)}-{m_hdr.group(3)}"
+                cur_has_id = False
+                cur_postings = []
+                m_id = id_pattern.search(line)
+                if m_id:
+                    seen_ids.add(m_id.group(1))
+                    cur_has_id = True
+                continue
+
+            m_id = id_pattern.search(line)
+            if m_id:
+                seen_ids.add(m_id.group(1))
+                cur_has_id = True
+
+            if cur_date and not cur_has_id:
+                m_post = posting_pattern.match(line)
+                if m_post:
+                    acct = m_post.group(1).strip()
+                    amt_norm = f"{Decimal(m_post.group(2)):.2f} {m_post.group(3)}"
+                    cur_postings.append((cur_date, acct, amt_norm))
+
+        flush_tx()
+
+    return seen_ids, legacy_counts
+
+
+def consume_legacy_match(
+    legacy_counts: Counter[tuple[str, str, str]],
+    seen_ids: set[str],
+    date_iso: str,
+    ledger_acct: str,
+    amt: Decimal,
+    cur: str,
+    tx_id: str,
+) -> bool:
+    sig = (date_iso, ledger_acct, f"{amt:.2f} {cur}")
+    if legacy_counts.get(sig, 0) > 0:
+        legacy_counts[sig] -= 1
+        seen_ids.add(tx_id)
+        return True
+    return False
 
 
 def categorize(payee: str, memo: str, amount: Decimal, cfg: dict, is_sparkasse: bool = False) -> str:
@@ -365,7 +421,13 @@ def fetch_eb_transactions(
     return txs
 
 
-def sync_eb_bank(cfg: dict, state: dict, bank_key: str, seen_ids: set[str]) -> list[str]:
+def sync_eb_bank(
+    cfg: dict,
+    state: dict,
+    bank_key: str,
+    seen_ids: set[str],
+    legacy_counts: Counter[tuple[str, str, str]],
+) -> list[str]:
     bank_state = state.get("enable_banking_banks", {}).get(bank_key, {})
     accounts = bank_state.get("accounts", [])
     if not accounts:
@@ -390,6 +452,8 @@ def sync_eb_bank(cfg: dict, state: dict, bank_key: str, seen_ids: set[str]) -> l
                 continue
             amt_obj = tx.get("transaction_amount", {})
             amt = parse_decimal(amt_obj.get("amount", "0"))
+            if amt == 0:
+                continue
             cur = (amt_obj.get("currency") or acct_cur or "EUR").strip().upper()
             if tx.get("credit_debit_indicator") == "DBIT" and amt > 0:
                 amt = -amt
@@ -402,7 +466,6 @@ def sync_eb_bank(cfg: dict, state: dict, bank_key: str, seen_ids: set[str]) -> l
             tx_id = f"eb:{bank_key}:{cur}:{ref}"
             if tx_id in seen_ids:
                 continue
-            seen_ids.add(tx_id)
 
             if bank_key == "wise":
                 ledger_acct = f"Assets:Checking:Wise:{cur}"
@@ -414,11 +477,19 @@ def sync_eb_bank(cfg: dict, state: dict, bank_key: str, seen_ids: set[str]) -> l
                 ledger_acct = "Assets:Checking:Sparkasse:Savings" if iban.endswith("15233950") else "Assets:Checking:Sparkasse:Main"
                 counter = categorize(payee, memo, amt, cfg, is_sparkasse=True)
 
-            out.append(format_entry(bdate, payee, tx_id, [(ledger_acct, f"{amt:.2f} {cur}"), (counter, "")]))
+            if consume_legacy_match(legacy_counts, seen_ids, bdate[:10], ledger_acct, amt, cur, tx_id):
+                continue
+
+            seen_ids.add(tx_id)
+            out.append(format_entry(bdate[:10], payee, tx_id, [(ledger_acct, f"{amt:.2f} {cur}"), (counter, "")]))
     return out
 
 
-def sync_sparkasse_csv(cfg: dict, seen_ids: set[str]) -> list[str]:
+def sync_sparkasse_csv(
+    cfg: dict,
+    seen_ids: set[str],
+    legacy_counts: Counter[tuple[str, str, str]],
+) -> list[str]:
     out: list[str] = []
     for path in sorted(DOWNLOADS_DIR.glob("*umsatz*.csv")):
         raw = path.read_text(encoding="latin-1", errors="replace")
@@ -432,6 +503,8 @@ def sync_sparkasse_csv(cfg: dict, seen_ids: set[str]) -> list[str]:
             yr = f"20{yr}" if len(yr) == 2 else yr
             bdate = f"{yr}-{mon}-{day}"
             amt = parse_decimal(row.get("Betrag", "0"))
+            if amt == 0:
+                continue
             cur = (row.get("Waehrung") or row.get("Währung") or "EUR").strip()
             payee = (row.get("Beguenstigter/Zahlungspflichtiger") or row.get("Begünstigter/Zahlungspflichtiger") or "").strip()
             memo = (row.get("Verwendungszweck") or row.get("Buchungstext") or "").strip()
@@ -442,6 +515,8 @@ def sync_sparkasse_csv(cfg: dict, seen_ids: set[str]) -> list[str]:
             h = hashlib.sha256(f"{iban}|{bdate}|{amt:.2f}|{cur}|{payee}|{memo}".encode()).hexdigest()[:16]
             tx_id = f"spcsv:{h}"
             if tx_id in seen_ids:
+                continue
+            if consume_legacy_match(legacy_counts, seen_ids, bdate, ledger_acct, amt, cur, tx_id):
                 continue
             seen_ids.add(tx_id)
             counter = categorize(payee, memo, amt, cfg, is_sparkasse=True)
@@ -467,7 +542,11 @@ def wise_request(method: str, url: str, token: str, sca_key_bytes: bytes | None,
     return r
 
 
-def sync_wise_api(cfg: dict, seen_ids: set[str]) -> list[str]:
+def sync_wise_api(
+    cfg: dict,
+    seen_ids: set[str],
+    legacy_counts: Counter[tuple[str, str, str]],
+) -> list[str]:
     wise_cfg = cfg["wise"]
     token = read_secret_text(wise_cfg["token_path"])
     sca_key = read_secret_bytes(wise_cfg["private_key_path"]) if wise_cfg.get("private_key_path") else None
@@ -512,14 +591,16 @@ def sync_wise_api(cfg: dict, seen_ids: set[str]) -> list[str]:
             tx_id = f"wise:{ref}:{cur}"
             if tx_id in seen_ids:
                 continue
-            seen_ids.add(tx_id)
             bdate = (tx.get("date") or "")[:10]
             amt_info = tx.get("amount") or {}
             amt = Decimal(str(amt_info.get("value", "0")))
+            wise_acct = f"Assets:Checking:Wise:{cur}"
+            if consume_legacy_match(legacy_counts, seen_ids, bdate, wise_acct, amt, cur, tx_id):
+                continue
+            seen_ids.add(tx_id)
             details = tx.get("details") or {}
             payee = details.get("merchant", {}).get("name") or details.get("description") or tx.get("type") or "Wise"
             fee_val = Decimal(str((tx.get("totalFees") or {}).get("value", "0")))
-            wise_acct = f"Assets:Checking:Wise:{cur}"
             tx_type = (details.get("type") or tx.get("type") or "").upper()
             if tx_type == "CONVERSION":
                 counter = "Equity:Transfers:FX"
@@ -533,7 +614,11 @@ def sync_wise_api(cfg: dict, seen_ids: set[str]) -> list[str]:
     return out
 
 
-def sync_wise_csv(cfg: dict, seen_ids: set[str]) -> list[str]:
+def sync_wise_csv(
+    cfg: dict,
+    seen_ids: set[str],
+    legacy_counts: Counter[tuple[str, str, str]],
+) -> list[str]:
     out: list[str] = []
     for path in sorted(DOWNLOADS_DIR.glob("statement_*.csv")):
         with path.open("r", encoding="utf-8-sig", newline="") as f:
@@ -549,9 +634,12 @@ def sync_wise_csv(cfg: dict, seen_ids: set[str]) -> list[str]:
                 tx_id = f"wisecsv:{ref}:{cur}" if ref else f"wisecsv:{hashlib.sha256(f'{bdate}|{amt}|{cur}|{payee}'.encode()).hexdigest()[:14]}"
                 if tx_id in seen_ids:
                     continue
+                wise_acct = f"Assets:Checking:Wise:{cur}"
+                if consume_legacy_match(legacy_counts, seen_ids, bdate, wise_acct, amt, cur, tx_id):
+                    continue
                 seen_ids.add(tx_id)
                 counter = categorize(payee, row.get("Payment Reference") or "", amt, cfg)
-                out.append(format_entry(bdate, payee, tx_id, [(f"Assets:Checking:Wise:{cur}", f"{amt:.2f} {cur}"), (counter, "")]))
+                out.append(format_entry(bdate, payee, tx_id, [(wise_acct, f"{amt:.2f} {cur}"), (counter, "")]))
         ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
         shutil.move(str(path), str(ARCHIVE_DIR / path.name))
     return out
@@ -634,15 +722,65 @@ def ensure_commodity_tracked(isin: str, state: dict) -> str:
     return symbol
 
 
-def parse_tr_rows(rows: list[dict], source_tag: str, state: dict, seen_ids: set[str]) -> list[str]:
+def normalize_tr_date(raw_date: str) -> str | None:
+    s = raw_date.strip()
+    m_iso = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$", s)
+    if m_iso:
+        return f"{m_iso.group(1)}-{m_iso.group(2)}-{m_iso.group(3)}"
+    m_eu = re.match(r"^(\d{2})[./](\d{2})[./](\d{4})(?:\s.*)?$", s)
+    if m_eu:
+        return f"{m_eu.group(3)}-{m_eu.group(2)}-{m_eu.group(1)}"
+    return None
+
+
+def detect_tr_cutoff_date(cfg: dict) -> str:
+    configured = (cfg.get("trade_republic", {}).get("since_date") or "").strip()
+    if configured:
+        return configured
+    tr_ledger = PAISA_DIR / "accounts" / "traderepublic.ledger"
+    if not tr_ledger.exists():
+        return ""
+    header_pattern = re.compile(r"^(\d{4})[-/](\d{2})[-/](\d{2})\s+")
+    dates: list[str] = []
+    opening_dates: list[str] = []
+    cur_date: str | None = None
+    has_opening = False
+    for line in tr_ledger.read_text(encoding="utf-8", errors="ignore").splitlines():
+        m_hdr = header_pattern.match(line)
+        if m_hdr:
+            if cur_date and has_opening:
+                opening_dates.append(cur_date)
+            cur_date = f"{m_hdr.group(1)}-{m_hdr.group(2)}-{m_hdr.group(3)}"
+            dates.append(cur_date)
+            has_opening = False
+            continue
+        if cur_date and "Equity:OpeningBalances" in line:
+            has_opening = True
+    if cur_date and has_opening:
+        opening_dates.append(cur_date)
+    if opening_dates and dates and min(dates) == max(opening_dates):
+        return max(opening_dates)
+    return ""
+
+
+def parse_tr_rows(
+    rows: list[dict],
+    source_tag: str,
+    state: dict,
+    seen_ids: set[str],
+    legacy_counts: Counter[tuple[str, str, str]],
+    cutoff_date: str = "",
+) -> list[str]:
     out: list[str] = []
     cash_acct = "Assets:Broker:TradeRepublic:Cash"
     for row in rows:
-        bdate = (row.get("date") or row.get("Date") or "")[:10]
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", bdate):
+        bdate = normalize_tr_date(row.get("date") or row.get("Date") or "")
+        if not bdate:
+            continue
+        if cutoff_date and bdate <= cutoff_date:
             continue
         tx_type = (row.get("type") or row.get("Type") or "").strip().upper()
-        cur = (row.get("currency") or "EUR").strip()
+        cur = (row.get("currency") or row.get("Currency") or "EUR").strip()
         val = parse_decimal(row.get("amount") or row.get("Value") or "0")
         fee = abs(parse_decimal(row.get("fee") or row.get("Fees") or "0"))
         tax = abs(parse_decimal(row.get("tax") or row.get("Taxes") or "0"))
@@ -652,6 +790,8 @@ def parse_tr_rows(rows: list[dict], source_tag: str, state: dict, seen_ids: set[
         raw_id = (row.get("transaction_id") or "").strip()
         tx_id = f"{source_tag}:{raw_id}" if raw_id else f"{source_tag}:{hashlib.sha256(f'{bdate}|{tx_type}|{val}|{isin}|{shares}|{note}'.encode()).hexdigest()[:16]}"
         if tx_id in seen_ids:
+            continue
+        if consume_legacy_match(legacy_counts, seen_ids, bdate, cash_acct, val, cur, tx_id):
             continue
         seen_ids.add(tx_id)
 
@@ -687,9 +827,15 @@ def parse_tr_rows(rows: list[dict], source_tag: str, state: dict, seen_ids: set[
     return out
 
 
-def sync_tr(cfg: dict, state: dict, seen_ids: set[str]) -> list[str]:
+def sync_tr(
+    cfg: dict,
+    state: dict,
+    seen_ids: set[str],
+    legacy_counts: Counter[tuple[str, str, str]],
+) -> list[str]:
     out: list[str] = []
     tr_cfg = cfg["trade_republic"]
+    cutoff_date = detect_tr_cutoff_date(cfg)
     if tr_cfg.get("enabled"):
         lookback = int(cfg["general"].get("lookback_days", 45))
         with tempfile.TemporaryDirectory() as tmp:
@@ -706,7 +852,6 @@ def sync_tr(cfg: dict, state: dict, seen_ids: set[str]) -> list[str]:
             cmd.extend([
                 "--lang",
                 "en",
-                "--date-isoformat",
                 "--last_days",
                 str(lookback),
                 "--sort",
@@ -714,17 +859,18 @@ def sync_tr(cfg: dict, state: dict, seen_ids: set[str]) -> list[str]:
             ])
             res = subprocess.run(cmd, check=False)
             if res.returncode == 0 and csv_path.exists():
-                raw = csv_path.read_text(encoding="utf-8-sig")
-                delim = ";" if ";" in raw.splitlines()[0] else ","
-                rows = list(csv.DictReader(raw.splitlines(), delimiter=delim))
-                out.extend(parse_tr_rows(rows, "tr", state, seen_ids))
+                lines = csv_path.read_text(encoding="utf-8-sig").splitlines()
+                if lines:
+                    delim = ";" if ";" in lines[0] else ","
+                    rows = list(csv.DictReader(lines, delimiter=delim))
+                    out.extend(parse_tr_rows(rows, "tr", state, seen_ids, legacy_counts, cutoff_date))
             else:
                 print("[trade_republic] pytr export failed (session may need refresh: paisa-sync auth-tr).", file=sys.stderr)
 
     for path in sorted(DOWNLOADS_DIR.glob("*transaction*export*.csv")):
         with path.open("r", encoding="utf-8-sig", newline="") as f:
             rows = list(csv.DictReader(f))
-        out.extend(parse_tr_rows(rows, "trcsv", state, seen_ids))
+        out.extend(parse_tr_rows(rows, "trcsv", state, seen_ids, legacy_counts, cutoff_date))
         ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
         shutil.move(str(path), str(ARCHIVE_DIR / path.name))
     return out
@@ -752,25 +898,25 @@ def cmd_init(state: dict) -> None:
 
 
 def cmd_sync(cfg: dict, state: dict) -> None:
-    seen_ids = collect_existing_ids()
+    seen_ids, legacy_counts = collect_existing_entries()
     counts = {}
 
     sp_entries: list[str] = []
     wise_entries: list[str] = []
 
     if cfg["enable_banking"].get("enabled"):
-        sp_entries.extend(sync_eb_bank(cfg, state, "sparkasse", seen_ids))
-        wise_entries.extend(sync_eb_bank(cfg, state, "wise", seen_ids))
+        sp_entries.extend(sync_eb_bank(cfg, state, "sparkasse", seen_ids, legacy_counts))
+        wise_entries.extend(sync_eb_bank(cfg, state, "wise", seen_ids, legacy_counts))
 
-    sp_entries.extend(sync_sparkasse_csv(cfg, seen_ids))
+    sp_entries.extend(sync_sparkasse_csv(cfg, seen_ids, legacy_counts))
     counts["sparkasse"] = append_entries(PAISA_DIR / "accounts" / "sparkasse.ledger", sp_entries)
 
     if cfg["wise"].get("enabled"):
-        wise_entries.extend(sync_wise_api(cfg, seen_ids))
-    wise_entries.extend(sync_wise_csv(cfg, seen_ids))
+        wise_entries.extend(sync_wise_api(cfg, seen_ids, legacy_counts))
+    wise_entries.extend(sync_wise_csv(cfg, seen_ids, legacy_counts))
     counts["wise"] = append_entries(PAISA_DIR / "accounts" / "wise.ledger", wise_entries)
 
-    tr_entries = sync_tr(cfg, state, seen_ids)
+    tr_entries = sync_tr(cfg, state, seen_ids, legacy_counts)
     counts["traderepublic"] = append_entries(PAISA_DIR / "accounts" / "traderepublic.ledger", tr_entries)
 
     print("Imported new transactions:", counts)
