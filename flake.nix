@@ -81,6 +81,7 @@
             {
               nixpkgs.overlays = [ customOverlay ];
               nixpkgs.config.allowUnfree = true;
+              nixpkgs.config.nvidia.acceptLicense = true;
               home-manager = {
                 useGlobalPkgs = true;
                 useUserPackages = true;
