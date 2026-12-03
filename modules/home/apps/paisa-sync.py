@@ -846,6 +846,8 @@ def sync_tr(
                 PYTR_SRC,
                 "pytr",
                 "export_transactions",
+                "--v2",
+                "--store_credentials",
             ]
             if tr_cfg.get("phone_no"):
                 cmd.extend(["--phone_no", tr_cfg["phone_no"]])
@@ -962,7 +964,11 @@ def main() -> None:
             fallback_countries=["BE"],
         )
     elif args.command == "auth-tr":
-        subprocess.run(["uvx", "--from", PYTR_SRC, "pytr", "login", "--v2"], check=True)
+        cmd = ["uvx", "--from", PYTR_SRC, "pytr", "login", "--v2", "--store_credentials"]
+        phone_no = (cfg.get("trade_republic", {}).get("phone_no") or "").strip()
+        if phone_no:
+            cmd.extend(["--phone_no", phone_no])
+        subprocess.run(cmd, check=True)
     else:
         cmd_sync(cfg, state)
 
