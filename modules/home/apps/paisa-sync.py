@@ -90,11 +90,23 @@ archive/
 """
 
 
+def deep_merge(base: dict, override: dict) -> dict:
+    merged = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = deep_merge(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
 def load_config() -> dict:
+    defaults = tomllib.loads(DEFAULT_CONFIG)
     if not CONFIG_PATH.exists():
-        return tomllib.loads(DEFAULT_CONFIG)
+        return defaults
     with CONFIG_PATH.open("rb") as f:
-        return tomllib.load(f)
+        user_cfg = tomllib.load(f)
+    return deep_merge(defaults, user_cfg)
 
 
 def load_state() -> dict:
