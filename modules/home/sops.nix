@@ -8,6 +8,6 @@
 
     secrets.enablebanking_pem = {
       mode = "0400";
-    }
+    };
   };
 }
