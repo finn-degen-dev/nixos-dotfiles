@@ -15,6 +15,7 @@
       "org.freedownloadmanager.Manager"
       "moe.karaokes.mugen"
       "com.boxy_svg.BoxySVG"
+      "info.portfolio_performance.PortfolioPerformance"
     ];
 
     # Disable onActivation to prevent blocking boot (was taking ~65s)
