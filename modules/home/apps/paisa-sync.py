@@ -31,6 +31,7 @@ STATE_PATH = Path.home() / ".local" / "state" / "paisa-sync" / "state.json"
 
 ENABLE_BANKING_API = "https://api.enablebanking.com"
 WISE_API = "https://api.wise.com"
+PYTR_SRC = "git+https://github.com/pytr-org/pytr.git"
 
 DEFAULT_CONFIG = r"""# Paths support ~, $HOME, and $XDG_RUNTIME_DIR (great for sops-nix)
 
@@ -695,8 +696,14 @@ def sync_tr(cfg: dict, state: dict, seen_ids: set[str]) -> list[str]:
             csv_path = Path(tmp) / "tr.csv"
             cmd = [
                 "uvx",
-                "pytr@latest",
+                "--from",
+                PYTR_SRC,
+                "pytr",
                 "export_transactions",
+            ]
+            if tr_cfg.get("phone_no"):
+                cmd.extend(["--phone_no", tr_cfg["phone_no"]])
+            cmd.extend([
                 "--lang",
                 "en",
                 "--date-isoformat",
@@ -704,9 +711,7 @@ def sync_tr(cfg: dict, state: dict, seen_ids: set[str]) -> list[str]:
                 str(lookback),
                 "--sort",
                 str(csv_path),
-            ]
-            if tr_cfg.get("phone_no"):
-                cmd[3:3] = ["--phone_no", tr_cfg["phone_no"]]
+            ])
             res = subprocess.run(cmd, check=False)
             if res.returncode == 0 and csv_path.exists():
                 raw = csv_path.read_text(encoding="utf-8-sig")
@@ -811,7 +816,7 @@ def main() -> None:
             fallback_countries=["BE"],
         )
     elif args.command == "auth-tr":
-        subprocess.run(["uvx", "pytr@latest", "login", "--v2"], check=True)
+        subprocess.run(["uvx", "--from", PYTR_SRC, "pytr", "login", "--v2"], check=True)
     else:
         cmd_sync(cfg, state)
 
