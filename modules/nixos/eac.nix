@@ -27,10 +27,27 @@ let
   };
 in
 {
+  boot.loader.systemd-boot.enable = lib.mkForce false;
+
+  boot.lanzaboote = {
+    enable = true;
+    pkiBundle = "/var/lib/sbctl";
+    configurationLimit = 8;
+    settings = {
+      editor = false;
+    };
+    autoGenerateKeys.enable = true;
+    autoEnrollKeys = {
+      enable = true;
+      includeMicrosoftKeys = true;
+      autoReboot = false;
+    };
+  };
+
   eacnix = {
     enable = true;
     vendor = "bazzite";
-    mode = "system";
+    mode = "specialisation";
 
     nvidia = {
       enable = true;
@@ -45,6 +62,7 @@ in
 
   environment.systemPackages = [
     easyanticheat-eos
+    pkgs.sbctl
   ];
 
   systemd.sockets.easyanticheat_eos = {

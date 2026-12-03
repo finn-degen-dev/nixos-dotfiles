@@ -19,13 +19,19 @@
 
     ytm-player.url = "github:peternaame-boop/ytm-player";
 
+    lanzaboote = {
+      url = "github:nix-community/lanzaboote";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
     eacnix = {
       url = "github:samos667/eacnix";
       inputs.nixpkgs.follows = "nixpkgs";
+      inputs.lanzaboote.follows = "lanzaboote";
     };
   };
 
-  outputs = { self, nixpkgs, home-manager, sops-nix, nix-flatpak, vicinae, ytm-player, eacnix, ... }:
+  outputs = { self, nixpkgs, home-manager, sops-nix, nix-flatpak, vicinae, ytm-player, lanzaboote, eacnix, ... }:
     let
       system = "x86_64-linux";
       meta = import ./lib/meta.nix;
@@ -73,6 +79,7 @@
           modules = [
             ./configuration.nix
             ./modules/nixos/security.nix
+            lanzaboote.nixosModules.lanzaboote
             eacnix.nixosModules.default
             home-manager.nixosModules.home-manager
             sops-nix.nixosModules.sops
