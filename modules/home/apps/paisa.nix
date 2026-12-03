@@ -12,6 +12,28 @@ let
     '';
   };
 
+  paisa-python = pkgs.python3.withPackages (ps: [
+    ps.cryptography
+    ps.pyjwt
+    ps.pyyaml
+    ps.requests
+  ]);
+
+  paisa-sync = pkgs.writeShellApplication {
+    name = "paisa-sync";
+    runtimeInputs = [
+      paisa-python
+      paisa-wrapped
+      pkgs.ledger
+      pkgs.uv
+      pkgs.git
+    ];
+    bashOptions = [ "nounset" "pipefail" ];
+    text = ''
+      exec python3 ${./paisa-sync.py} "$@"
+    '';
+  };
+
   paisa-app = pkgs.writeShellApplication {
     name = "paisa-app";
     runtimeInputs = [
@@ -67,6 +89,9 @@ in
   home.packages = [
     paisa-wrapped
     pkgs.ledger
+    pkgs.uv
+    pkgs.git
+    paisa-sync
     paisa-app
   ];
 
