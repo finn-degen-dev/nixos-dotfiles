@@ -33,7 +33,7 @@ ENABLE_BANKING_API = "https://api.enablebanking.com"
 WISE_API = "https://api.wise.com"
 
 DEFAULT_CONFIG = """\
-# Paths can point directly to sops-nix secret files (e.g. /run/user/1000/secrets/...)
+# Paths support $XDG_RUNTIME_DIR and other env vars (great for sops-nix)
 
 [general]
 lookback_days = 45
@@ -44,11 +44,14 @@ run_paisa_update = true
 [enable_banking]
 enabled = false
 application_id = ""
-private_key_path = ""
+private_key_path = "$XDG_RUNTIME_DIR/secrets/enablebanking_pem"
 aspsp_name = "Sparkasse Nürnberg"
 aspsp_country = "DE"
-redirect_url = "http://localhost:8080/callback"
+wise_aspsp_name = "Wise"
+wise_aspsp_country = "DE"
+redirect_url = "https://localhost:8080/callback"
 
+# Legacy direct Wise token (kept optional in case you ever want CSV/token fallback)
 [wise]
 enabled = false
 token_path = ""
@@ -96,10 +99,16 @@ def load_config() -> dict:
 
 def load_state() -> dict:
     if not STATE_PATH.exists():
-        return {"isin_map": {"IE00B3YLTY66": {"symbol": "SPYI", "yahoo": "SPYI.DE"}}}
+        return {
+            "isin_map": {"IE00B3YLTY66": {"symbol": "SPYI", "yahoo": "SPYI.DE"}},
+            "enable_banking_banks": {},
+        }
     with STATE_PATH.open("r", encoding="utf-8") as f:
         data = json.load(f)
     data.setdefault("isin_map", {"IE00B3YLTY66": {"symbol": "SPYI", "yahoo": "SPYI.DE"}})
+    banks = data.setdefault("enable_banking_banks", {})
+    if "enable_banking" in data and "sparkasse" not in banks:
+        banks["sparkasse"] = data.pop("enable_banking")
     return data
 
 
@@ -226,25 +235,43 @@ def make_eb_headers(cfg: dict) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def auth_sparkasse(cfg: dict, state: dict) -> None:
+def auth_eb_bank(
+    cfg: dict,
+    state: dict,
+    bank_key: str,
+    aspsp_name: str,
+    aspsp_country: str,
+    fallback_countries: list[str] | None = None,
+) -> None:
     eb = cfg["enable_banking"]
     if not eb.get("application_id") or not eb.get("private_key_path"):
         raise SystemExit("Set [enable_banking] application_id and private_key_path in config.toml first.")
     headers = make_eb_headers(cfg)
     valid_until = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=175)).isoformat()
-    body = {
-        "access": {"valid_until": valid_until},
-        "aspsp": {"name": eb["aspsp_name"], "country": eb["aspsp_country"]},
-        "state": str(uuid.uuid4()),
-        "redirect_url": eb["redirect_url"],
-        "psu_type": "personal",
-    }
-    r = requests.post(f"{ENABLE_BANKING_API}/auth", json=body, headers=headers, timeout=30)
-    if not r.ok:
-        raise SystemExit(f"Enable Banking /auth failed ({r.status_code}): {r.text}")
-    auth_url = r.json()["url"]
-    print("\nOpen this URL in your browser and authorize with pushTAN:\n")
-    print(f"  {auth_url}\n")
+
+    countries_to_try = [aspsp_country] + [c for c in (fallback_countries or []) if c != aspsp_country]
+    auth_resp = None
+    used_country = aspsp_country
+    for country in countries_to_try:
+        body = {
+            "access": {"valid_until": valid_until},
+            "aspsp": {"name": aspsp_name, "country": country},
+            "state": str(uuid.uuid4()),
+            "redirect_url": eb["redirect_url"],
+            "psu_type": "personal",
+        }
+        r = requests.post(f"{ENABLE_BANKING_API}/auth", json=body, headers=headers, timeout=30)
+        if r.ok:
+            auth_resp = r.json()
+            used_country = country
+            break
+        if r.status_code not in (400, 404):
+            raise SystemExit(f"Enable Banking /auth failed ({r.status_code}): {r.text}")
+    if not auth_resp:
+        raise SystemExit(f"Enable Banking /auth failed for {aspsp_name} ({countries_to_try}). Check ASPSP name/country.")
+
+    print(f"\n[{bank_key}] Open this URL in your browser ({aspsp_name}, {used_country}) and approve:\n")
+    print(f"  {auth_resp['url']}\n")
     redirected = input("Paste the full redirected callback URL here: ").strip()
     code_vals = parse_qs(urlparse(redirected).query).get("code")
     if not code_vals:
@@ -253,28 +280,88 @@ def auth_sparkasse(cfg: dict, state: dict) -> None:
     if not s.ok:
         raise SystemExit(f"Enable Banking /sessions failed ({s.status_code}): {s.text}")
     session_data = s.json()
-    state["enable_banking"] = {
+    state["enable_banking_banks"][bank_key] = {
         "session_id": session_data.get("session_id"),
+        "aspsp": aspsp_name,
+        "country": used_country,
         "accounts": [
             {
                 "uid": a["uid"],
                 "iban": (a.get("account_id") or {}).get("iban", ""),
                 "name": a.get("name", ""),
+                "currency": a.get("currency", ""),
             }
             for a in session_data.get("accounts", [])
         ],
     }
     save_state(state)
-    print(f"Saved Enable Banking session with {len(state['enable_banking']['accounts'])} account(s).")
+    accts = state["enable_banking_banks"][bank_key]["accounts"]
+    print(f"Saved Enable Banking '{bank_key}' session with {len(accts)} account(s):")
+    for a in accts:
+        print(f"  - {a.get('currency') or '?'} | {a.get('iban') or a['uid']} | {a.get('name')}")
 
 
-def sync_sparkasse_eb(cfg: dict, state: dict, seen_ids: set[str]) -> list[str]:
-    eb_state = state.get("enable_banking", {})
-    accounts = eb_state.get("accounts", [])
+def extract_eb_payee(tx: dict, amt: Decimal, bank_key: str) -> tuple[str, str]:
+    raw_remit = [s.strip() for s in (tx.get("remittance_information") or []) if str(s).strip()]
+    memo = " ".join(raw_remit)
+    cp = (tx.get("creditor") or {}).get("name") if amt < 0 else (tx.get("debtor") or {}).get("name")
+    cp = (cp or "").strip()
+    if cp and not (bank_key == "wise" and cp.upper().startswith("CARD-")):
+        return cp, memo
+    for line in raw_remit:
+        if not re.match(r"^(POS|CARD-)\b", line, re.IGNORECASE):
+            return line, memo
+    return cp or memo or (tx.get("bank_transaction_code") or {}).get("description", bank_key.title()), memo
+
+
+def fetch_eb_transactions(
+    headers: dict[str, str],
+    uid: str,
+    date_from: str,
+    date_to: str,
+    bank_key: str,
+) -> list[dict]:
+    txs: list[dict] = []
+    continuation: str | None = None
+    seen_continuations: set[str] = set()
+    cur_from = date_from
+
+    while True:
+        params = {"date_from": cur_from, "date_to": date_to}
+        if continuation:
+            params["continuation_key"] = continuation
+        r = requests.get(f"{ENABLE_BANKING_API}/accounts/{uid}/transactions", headers=headers, params=params, timeout=30)
+        if r.status_code == 422 and "WRONG_TRANSACTIONS_PERIOD" in r.text and not continuation:
+            cur_from = (dt.date.today() - dt.timedelta(days=30)).isoformat()
+            r = requests.get(
+                f"{ENABLE_BANKING_API}/accounts/{uid}/transactions",
+                headers=headers,
+                params={"date_from": cur_from, "date_to": date_to},
+                timeout=30,
+            )
+        if r.status_code in (401, 403):
+            print(f"[{bank_key}] Consent expired/unauthorized ({r.status_code}). Run: paisa-sync auth-{bank_key}", file=sys.stderr)
+            return txs
+        r.raise_for_status()
+        payload = r.json()
+        txs.extend(payload.get("transactions", []))
+        next_cont = payload.get("continuation_key")
+        if not next_cont or next_cont in seen_continuations:
+            break
+        seen_continuations.add(next_cont)
+        continuation = next_cont
+    return txs
+
+
+def sync_eb_bank(cfg: dict, state: dict, bank_key: str, seen_ids: set[str]) -> list[str]:
+    bank_state = state.get("enable_banking_banks", {}).get(bank_key, {})
+    accounts = bank_state.get("accounts", [])
     if not accounts:
         return []
     headers = make_eb_headers(cfg)
     lookback = int(cfg["general"].get("lookback_days", 45))
+    if bank_key == "wise":
+        lookback = min(lookback, 89)
     date_from = (dt.date.today() - dt.timedelta(days=lookback)).isoformat()
     date_to = dt.date.today().isoformat()
     out: list[str] = []
@@ -282,49 +369,40 @@ def sync_sparkasse_eb(cfg: dict, state: dict, seen_ids: set[str]) -> list[str]:
     for acct in accounts:
         uid = acct["uid"]
         iban = acct.get("iban", "")
-        ledger_acct = "Assets:Checking:Sparkasse:Savings" if iban.endswith("15233950") else "Assets:Checking:Sparkasse:Main"
-        continuation = None
-        while True:
-            params = {"date_from": date_from, "date_to": date_to}
-            if continuation:
-                params["continuation_key"] = continuation
-            r = requests.get(f"{ENABLE_BANKING_API}/accounts/{uid}/transactions", headers=headers, params=params, timeout=30)
-            if r.status_code in (401, 403):
-                print(f"[sparkasse] Consent expired or unauthorized ({r.status_code}). Run: paisa-sync auth-sparkasse", file=sys.stderr)
-                return out
-            r.raise_for_status()
-            payload = r.json()
-            for tx in payload.get("transactions", []):
-                if tx.get("status", "BOOK") != "BOOK":
-                    continue
-                bdate = tx.get("booking_date") or tx.get("value_date")
-                if not bdate:
-                    continue
-                amt_obj = tx.get("transaction_amount", {})
-                amt = parse_decimal(amt_obj.get("amount", "0"))
-                cur = amt_obj.get("currency", "EUR")
-                if tx.get("credit_debit_indicator") == "DBIT" and amt > 0:
-                    amt = -amt
-                elif tx.get("credit_debit_indicator") == "CRDT" and amt < 0:
-                    amt = -amt
-                payee = (
-                    (tx.get("creditor") or {}).get("name")
-                    if amt < 0
-                    else (tx.get("debtor") or {}).get("name")
-                ) or ""
-                memo = " ".join(tx.get("remittance_information") or [])
-                if not payee:
-                    payee = memo or (tx.get("bank_transaction_code") or {}).get("description", "Sparkasse")
-                ref = tx.get("entry_reference") or hashlib.sha256(f"{uid}|{bdate}|{amt}|{cur}|{payee}|{memo}".encode()).hexdigest()[:16]
-                tx_id = f"eb:{ref}"
-                if tx_id in seen_ids:
-                    continue
-                seen_ids.add(tx_id)
+        acct_cur = (acct.get("currency") or "").strip().upper()
+        for tx in fetch_eb_transactions(headers, uid, date_from, date_to, bank_key):
+            if tx.get("status", "BOOK") != "BOOK":
+                continue
+            bdate = tx.get("booking_date") or tx.get("value_date")
+            if not bdate:
+                continue
+            amt_obj = tx.get("transaction_amount", {})
+            amt = parse_decimal(amt_obj.get("amount", "0"))
+            cur = (amt_obj.get("currency") or acct_cur or "EUR").strip().upper()
+            if tx.get("credit_debit_indicator") == "DBIT" and amt > 0:
+                amt = -amt
+            elif tx.get("credit_debit_indicator") == "CRDT" and amt < 0:
+                amt = -amt
+            payee, memo = extract_eb_payee(tx, amt, bank_key)
+            ref = tx.get("entry_reference") or tx.get("transaction_id") or hashlib.sha256(
+                f"{uid}|{bdate}|{amt:.2f}|{cur}|{payee}|{memo}".encode()
+            ).hexdigest()[:16]
+            tx_id = f"eb:{bank_key}:{cur}:{ref}"
+            if tx_id in seen_ids:
+                continue
+            seen_ids.add(tx_id)
+
+            if bank_key == "wise":
+                ledger_acct = f"Assets:Checking:Wise:{cur}"
+                if re.search(r"^(Converted|Wise FX)\b", f"{payee} {memo}", re.IGNORECASE):
+                    counter = "Equity:Transfers:FX"
+                else:
+                    counter = categorize(payee, memo, amt, cfg, is_sparkasse=False)
+            else:
+                ledger_acct = "Assets:Checking:Sparkasse:Savings" if iban.endswith("15233950") else "Assets:Checking:Sparkasse:Main"
                 counter = categorize(payee, memo, amt, cfg, is_sparkasse=True)
-                out.append(format_entry(bdate, payee, tx_id, [(ledger_acct, f"{amt:.2f} {cur}"), (counter, "")]))
-            continuation = payload.get("continuation_key")
-            if not continuation:
-                break
+
+            out.append(format_entry(bdate, payee, tx_id, [(ledger_acct, f"{amt:.2f} {cur}"), (counter, "")]))
     return out
 
 
@@ -662,12 +740,15 @@ def cmd_sync(cfg: dict, state: dict) -> None:
     counts = {}
 
     sp_entries: list[str] = []
+    wise_entries: list[str] = []
+
     if cfg["enable_banking"].get("enabled"):
-        sp_entries.extend(sync_sparkasse_eb(cfg, state, seen_ids))
+        sp_entries.extend(sync_eb_bank(cfg, state, "sparkasse", seen_ids))
+        wise_entries.extend(sync_eb_bank(cfg, state, "wise", seen_ids))
+
     sp_entries.extend(sync_sparkasse_csv(cfg, seen_ids))
     counts["sparkasse"] = append_entries(PAISA_DIR / "accounts" / "sparkasse.ledger", sp_entries)
 
-    wise_entries: list[str] = []
     if cfg["wise"].get("enabled"):
         wise_entries.extend(sync_wise_api(cfg, seen_ids))
     wise_entries.extend(sync_wise_csv(cfg, seen_ids))
@@ -697,7 +778,7 @@ def cmd_sync(cfg: dict, state: dict) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Bi-weekly automated sync for Paisa")
-    parser.add_argument("command", nargs="?", default="sync", choices=["init", "sync", "auth-sparkasse", "auth-tr"])
+    parser.add_argument("command", nargs="?", default="sync", choices=["init", "sync", "auth-sparkasse", "auth-wise", "auth-tr"])
     args = parser.parse_args()
 
     cfg = load_config()
@@ -706,7 +787,18 @@ def main() -> None:
     if args.command == "init":
         cmd_init(state)
     elif args.command == "auth-sparkasse":
-        auth_sparkasse(cfg, state)
+        eb = cfg["enable_banking"]
+        auth_eb_bank(cfg, state, "sparkasse", eb["aspsp_name"], eb["aspsp_country"])
+    elif args.command == "auth-wise":
+        eb = cfg["enable_banking"]
+        auth_eb_bank(
+            cfg,
+            state,
+            "wise",
+            eb.get("wise_aspsp_name", "Wise"),
+            eb.get("wise_aspsp_country", "DE"),
+            fallback_countries=["BE"],
+        )
     elif args.command == "auth-tr":
         subprocess.run(["uvx", "pytr@latest", "login", "--v2"], check=True)
     else:
