@@ -777,7 +777,7 @@ def parse_tr_rows(
     cutoff_date: str = "",
 ) -> list[str]:
     out: list[str] = []
-    cash_acct = "Assets:Broker:TradeRepublic:Cash"
+    cash_acct = "Assets:Checking:TradeRepublic:Cash"
     for row in rows:
         bdate = normalize_tr_date(row.get("date") or row.get("Date") or "")
         if not bdate:
