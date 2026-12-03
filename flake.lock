@@ -17,7 +17,9 @@
     },
     "eacnix": {
       "inputs": {
-        "lanzaboote": "lanzaboote",
+        "lanzaboote": [
+          "lanzaboote"
+        ],
         "nixpkgs": [
           "nixpkgs"
         ]
@@ -33,6 +35,22 @@
       "original": {
         "owner": "samos667",
         "repo": "eacnix",
+        "type": "github"
+      }
+    },
+    "flake-compat": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1767039857,
+        "narHash": "sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns=",
+        "owner": "NixOS",
+        "repo": "flake-compat",
+        "rev": "5edf11c44bc78a0d334f6334cdaf7d60d732daab",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "flake-compat",
         "type": "github"
       }
     },
@@ -79,12 +97,9 @@
       "inputs": {
         "crane": "crane",
         "nixpkgs": [
-          "eacnix",
           "nixpkgs"
         ],
-        "pre-commit": [
-          "eacnix"
-        ],
+        "pre-commit": "pre-commit",
         "rust-overlay": "rust-overlay"
       },
       "locked": {
@@ -202,10 +217,33 @@
         "type": "github"
       }
     },
+    "pre-commit": {
+      "inputs": {
+        "flake-compat": "flake-compat",
+        "nixpkgs": [
+          "lanzaboote",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1793686154,
+        "narHash": "sha256-Zb/0L3soxrkfcrywpfp0J++0WFLB3tzh0Xtx9up+VNc=",
+        "owner": "cachix",
+        "repo": "git-hooks.nix",
+        "rev": "204b6977e00caac19e2313015a598543ca7be150",
+        "type": "github"
+      },
+      "original": {
+        "owner": "cachix",
+        "repo": "git-hooks.nix",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "eacnix": "eacnix",
         "home-manager": "home-manager",
+        "lanzaboote": "lanzaboote",
         "nix-flatpak": "nix-flatpak",
         "nixpkgs": "nixpkgs",
         "sops-nix": "sops-nix",
@@ -216,7 +254,6 @@
     "rust-overlay": {
       "inputs": {
         "nixpkgs": [
-          "eacnix",
           "lanzaboote",
           "nixpkgs"
         ]

@@ -60,6 +60,14 @@ in
     };
   };
 
+  # Epic's live EAC v2 check requires sysctl.kernel.kexec_load_disabled=1 on /proc/cmdline,
+  # whereas upstream eacnix only sets it via post-boot sysctl.
+  specialisation.eac.configuration = {
+    boot.kernelParams = [
+      "sysctl.kernel.kexec_load_disabled=1"
+    ];
+  };
+
   environment.systemPackages = [
     easyanticheat-eos
     pkgs.sbctl
