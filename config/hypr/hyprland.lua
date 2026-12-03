@@ -159,6 +159,7 @@ hl.window_rule({
 -- ----------------------------------------------------------------------------
 hl.bind(mainMod .. " + Return", hl.dsp.exec_cmd("alacritty"))
 hl.bind(mainMod .. " + W", hl.dsp.window.close())
+hl.bind(mainMod .. " + Escape", hl.dsp.exec_cmd("loginctl lock-session"))
 hl.bind(mainMod .. " + CTRL + Q", hl.dsp.exit())
 hl.bind(mainMod .. " + SHIFT + F", hl.dsp.exec_cmd("thunar"))
 hl.bind(mainMod .. " + SHIFT + B", hl.dsp.exec_cmd("librewolf"))

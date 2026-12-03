@@ -24,6 +24,7 @@ in
     wl-clipboard
     waybar
     hypridle
+    hyprlock
     hypridle-battery-suspend
   ];
 

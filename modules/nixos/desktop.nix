@@ -212,6 +212,7 @@ in
 
   services.gnome.gnome-keyring.enable = true;
   security.pam.services.greetd.enableGnomeKeyring = true;
+  security.pam.services.hyprlock = {};
 
   services.libinput.enable = true;
   services.joycond.enable = true;

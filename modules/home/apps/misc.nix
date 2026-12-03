@@ -118,16 +118,13 @@ in
     # Desktop & system utilities
     brightnessctl
     wireplumber
-    lxappearance
-    gnome-themes-extra
     gsettings-desktop-schemas
     pamixer
     xfconf
     bluetui
-    xsel
-    xclip
     grim
     slurp
+    wf-recorder
     qt5.qtwayland
     wl-clicker
     zbar
@@ -149,7 +146,6 @@ in
 
     # Media, creative & audio/video
     mpv
-    peek
     gifski
     aseprite
     tenacity

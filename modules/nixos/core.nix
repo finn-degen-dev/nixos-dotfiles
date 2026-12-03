@@ -30,21 +30,11 @@
   systemd.services.NetworkManager-wait-online.enable = false;
   networking.nameservers = [ "1.1.1.1" "1.0.0.1" ];
   networking.nftables.enable = true;
-  
-  networking.firewall = {
-    allowedTCPPorts = [ 53317 8080 9090 ];
-    allowedUDPPorts = [ 53317 ];
-  };
 
   time.timeZone = "Europe/Berlin";
 
   hardware.enableRedistributableFirmware = true;
   hardware.rtl-sdr.enable = true;
-
-  nixpkgs.config.allowUnfree = true;
-
-  # Enable usbmuxd to communicate with iOS devices over USB
-  services.usbmuxd.enable = true;
 
   # Power management and thermal tuning
   services.upower.enable = true;
@@ -67,8 +57,7 @@
   '';
 
   environment.systemPackages = with pkgs; [
-    vim wget git pciutils lshw tree calibre wireguard-tools proton-vpn wl-clicker gtk3
-    libimobiledevice ifuse # Required for mounting and interacting with iOS devices
+    wget git pciutils lshw tree calibre wireguard-tools proton-vpn gtk3
     libsmbios
     mcp-nixos
     # Wrapper for passwordless nixos-rebuild (uses current system's nixos-rebuild)
@@ -78,7 +67,7 @@
     '')
   ];
 
-  networking.firewall.checkReversePath = "loose"; 
+  networking.firewall.checkReversePath = "loose";
 
   services.pcscd = {
     enable = true;
@@ -102,7 +91,7 @@
     XDG_SESSION_DESKTOP = "Hyprland";
   };
 
-  # MAGIC FIX FOR NEOVIM (MASON) & PRECOMPILED BINARIES
+  # Support precompiled dynamically linked binaries (e.g. unity-cli, external sidecars)
   programs.nix-ld.enable = true;
   programs.nix-ld.libraries = with pkgs; [
     stdenv.cc.cc zlib fuse3 icu nss openssl curl expat
