@@ -25,8 +25,8 @@ jobs:
         uses: cachix/install-nix-action@v27
         with:
           extra_nix_config: |
-            trusted-substituters = https://cache.nixos.org https://cuda-maintainers.cachix.org https://vicinae.cachix.org
-            trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= cuda-maintainers.cachix.org-1:0dq3bujKpuEPMCX6U4WylrUDZ9JyUG0VpVZa7CNfq5U= vicinae.cachix.org-1:1kDrfienkGHPYbkpNj1mWTr7Fm1+zcenzgTizIcI3oc=
+            trusted-substituters = https://cache.nixos.org https://cache.nixos-cuda.org https://vicinae.cachix.org
+            trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= cache.nixos-cuda.org:74DUi4Ye579gUqzH4ziL9IyiJBlDpMRn9MBN8oNan9M= vicinae.cachix.org-1:1kDrfienkGHPYbkpNj1mWTr7Fm1+zcenzgTizIcI3oc=
 
       - name: Setup Cachix
         uses: cachix/cachix-action@v15
@@ -42,7 +42,9 @@ jobs:
         run: |
           nix build .#packages.x86_64-linux.nchat-patched \
                     .#packages.x86_64-linux.concord-tui-fixed \
-                    .#packages.x86_64-linux.aseprite
+                    .#packages.x86_64-linux.aseprite \
+                    .#packages.x86_64-linux.hplipWithPlugin \
+                    .#packages.x86_64-linux.ytm-player-full
 
       - name: Fast System Evaluation Check
         run: |

@@ -60,7 +60,10 @@
 
       ciPkgs = import nixpkgs {
         inherit system;
-        config.allowUnfree = true;
+        config = {
+          allowUnfree = true;
+          nvidia.acceptLicense = true;
+        };
         overlays = [ customOverlay ];
       };
     in
@@ -69,6 +72,8 @@
         nchat-patched = ciPkgs.nchat-patched;
         concord-tui-fixed = ciPkgs.concord-tui-fixed;
         aseprite = ciPkgs.aseprite;
+        hplipWithPlugin = ciPkgs.hplipWithPlugin;
+        ytm-player-full = ytm-player.packages.${system}.ytm-player-full;
       };
 
       nixosConfigurations = {
