@@ -3,19 +3,10 @@
 {
   boot.loader.efi.canTouchEfiVariables = true;
   boot.kernelParams = [ ];
-  boot.loader.grub = {
+  boot.loader.systemd-boot = {
     enable = true;
-    efiSupport = true;
-    device = "nodev";          # Required for EFI
-    useOSProber = false;       # Windows dualboot removed - no longer needed
-    configurationLimit = 20;   # Keeps the last 20 generations in the "Advanced" submenu
-    splashImage = null;
-    extraConfig = ''
-      set menu_color_normal=light-gray/black
-      set menu_color_highlight=white/dark-gray
-      set color_normal=light-gray/black
-      set color_highlight=white/dark-gray
-    '';
+    configurationLimit = 20;
+    editor = false;
   };
 
   hardware.uinput.enable = true;

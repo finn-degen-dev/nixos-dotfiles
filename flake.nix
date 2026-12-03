@@ -18,9 +18,14 @@
     vicinae.url = "github:vicinaehq/vicinae";
 
     ytm-player.url = "github:peternaame-boop/ytm-player";
+
+    eacnix = {
+      url = "github:samos667/eacnix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs, home-manager, sops-nix, nix-flatpak, vicinae, ytm-player, ... }:
+  outputs = { self, nixpkgs, home-manager, sops-nix, nix-flatpak, vicinae, ytm-player, eacnix, ... }:
     let
       system = "x86_64-linux";
       meta = import ./lib/meta.nix;
@@ -68,6 +73,7 @@
           modules = [
             ./configuration.nix
             ./modules/nixos/security.nix
+            eacnix.nixosModules.default
             home-manager.nixosModules.home-manager
             sops-nix.nixosModules.sops
             nix-flatpak.nixosModules.nix-flatpak

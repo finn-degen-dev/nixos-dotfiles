@@ -6,6 +6,7 @@
       ./hardware-configuration.nix
       ./modules/nixos/core.nix
       ./modules/nixos/gpu.nix
+      ./modules/nixos/eac.nix
       ./modules/nixos/desktop.nix
       ./modules/nixos/audio.nix
       ./modules/nixos/flatpak.nix

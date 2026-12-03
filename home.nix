@@ -36,6 +36,7 @@
     ./modules/home/apps/flatpak-auto-update.nix
     ./modules/home/apps/karaoke/default.nix
     ./modules/home/apps/kbm2pad.nix
+    ./modules/home/apps/heroic.nix
     ./modules/home/apps/webapps.nix
     ./modules/home/apps/comms/default.nix
     ./modules/home/apps/paisa.nix
