@@ -95,6 +95,29 @@ in
     paisa-app
   ];
 
+  systemd.user.services.paisa-ecb-rates = {
+    Unit = {
+      Description = "Fetch daily ECB exchange rates into Paisa prices.ledger";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      ExecStart = "${paisa-sync}/bin/paisa-sync ecb-rates";
+      Nice = 19;
+    };
+  };
+
+  systemd.user.timers.paisa-ecb-rates = {
+    Unit.Description = "Update Paisa ECB FX rates daily after 16:30 CET";
+    Timer = {
+      OnCalendar = "*-*-* 16:30:00";
+      Persistent = true;
+      RandomizedDelaySec = "5min";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   xdg.desktopEntries.paisa = {
     name = "Paisa";
     genericName = "Personal Finance Manager";

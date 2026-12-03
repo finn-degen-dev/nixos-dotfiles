@@ -13,6 +13,7 @@ import sys
 import tempfile
 import tomllib
 import uuid
+import xml.etree.ElementTree as ET
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -58,6 +59,10 @@ enabled = false
 token_path = ""
 private_key_path = ""
 currencies = ["EUR", "USD", "CNY", "DKK", "GBP", "PLN"]
+
+[ecb_rates]
+enabled = true
+currencies = ["USD", "CNY", "DKK", "GBP", "PLN"]
 
 [trade_republic]
 enabled = false
@@ -878,6 +883,139 @@ def sync_tr(
     return out
 
 
+def fetch_ecb_rates(currencies: set[str]) -> dict[tuple[str, str], Decimal]:
+    urls = [
+        "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist-90d.xml",
+        "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml",
+    ]
+    xml_text = ""
+    last_exc: Exception | None = None
+    for url in urls:
+        try:
+            r = requests.get(url, timeout=20)
+            r.raise_for_status()
+            xml_text = r.text
+            break
+        except Exception as exc:
+            last_exc = exc
+    if not xml_text:
+        raise RuntimeError(f"Failed to fetch ECB rates: {last_exc}")
+
+    root = ET.fromstring(xml_text)
+    rates: dict[tuple[str, str], Decimal] = {}
+    for cube in root.iter():
+        if not cube.tag.endswith("Cube"):
+            continue
+        date_iso = cube.attrib.get("time")
+        if not date_iso or not re.match(r"^\d{4}-\d{2}-\d{2}$", date_iso):
+            continue
+        date_slash = date_iso.replace("-", "/")
+        for child in cube:
+            if not child.tag.endswith("Cube"):
+                continue
+            cur = (child.attrib.get("currency") or "").strip().upper()
+            rate_raw = (child.attrib.get("rate") or "").strip()
+            if not cur or cur == "EUR" or (currencies and cur not in currencies):
+                continue
+            try:
+                eur_to_cur = Decimal(rate_raw)
+                if eur_to_cur > 0:
+                    rates[(date_slash, cur)] = (Decimal("1") / eur_to_cur).quantize(Decimal("0.000001"))
+            except InvalidOperation:
+                continue
+    return rates
+
+
+def ensure_prices_included() -> None:
+    main_ledger = PAISA_DIR / "main.ledger"
+    if not main_ledger.exists():
+        return
+    content = main_ledger.read_text(encoding="utf-8")
+    if re.search(r"^\s*include\s+prices\.ledger\b", content, re.MULTILINE):
+        return
+    addition = "include prices.ledger\n"
+    if content and not content.endswith("\n"):
+        addition = "\n" + addition
+    main_ledger.write_text(content + addition, encoding="utf-8")
+
+
+def sync_ecb_rates(cfg: dict) -> int:
+    ecb_cfg = cfg.get("ecb_rates", {})
+    if not ecb_cfg.get("enabled", True):
+        return 0
+    raw_curs = ecb_cfg.get("currencies") or cfg.get("wise", {}).get("currencies") or ["USD", "CNY", "DKK", "GBP", "PLN"]
+    currencies = {str(c).strip().upper() for c in raw_curs if str(c).strip().upper() != "EUR"}
+    if not currencies:
+        return 0
+
+    try:
+        fetched = fetch_ecb_rates(currencies)
+    except Exception as exc:
+        print(f"[ecb] Rate fetch skipped: {exc}", file=sys.stderr)
+        return 0
+    if not fetched:
+        return 0
+
+    prices_path = PAISA_DIR / "prices.ledger"
+    existing: dict[tuple[str, str], str] = {}
+    if prices_path.exists():
+        p_re = re.compile(r"^P\s+(\d{4}/\d{2}/\d{2})\s+([A-Z]{3})\s+([0-9.]+)\s+EUR\s*$")
+        for line in prices_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = p_re.match(line.strip())
+            if m:
+                existing[(m.group(1), m.group(2))] = m.group(3)
+
+    changed = 0
+    merged = dict(existing)
+    for key, val in fetched.items():
+        val_str = f"{val:.6f}"
+        if existing.get(key) != val_str:
+            merged[key] = val_str
+            changed += 1
+
+    if changed == 0 and prices_path.exists():
+        ensure_prices_included()
+        return 0
+
+    PAISA_DIR.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "; Official ECB reference exchange rates (1 <CUR> = X EUR)",
+        "; Auto-updated by paisa-sync (source: ecb.europa.eu)",
+        "",
+    ]
+    for date_slash, cur in sorted(merged.keys()):
+        lines.append(f"P {date_slash} {cur} {merged[(date_slash, cur)]} EUR")
+    prices_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ensure_prices_included()
+    return changed
+
+
+def commit_and_push_repo(cfg: dict, msg: str) -> None:
+    if not cfg["general"].get("auto_git_commit", True) or not (PAISA_DIR / ".git").exists():
+        return
+    status = subprocess.run(["git", "-C", str(PAISA_DIR), "status", "--porcelain"], capture_output=True, text=True, check=True)
+    if not status.stdout.strip():
+        return
+    subprocess.run(["git", "-C", str(PAISA_DIR), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(PAISA_DIR), "commit", "-m", msg], check=True)
+    if cfg["general"].get("auto_git_push", True):
+        remotes = subprocess.run(["git", "-C", str(PAISA_DIR), "remote"], capture_output=True, text=True, check=True)
+        if remotes.stdout.strip():
+            subprocess.run(["git", "-C", str(PAISA_DIR), "push"], check=False)
+
+
+def cmd_ecb_rates(cfg: dict) -> None:
+    changed = sync_ecb_rates(cfg)
+    print(f"Updated ECB exchange rates in {PAISA_DIR / 'prices.ledger'}: {changed} entries")
+    if changed == 0:
+        return
+    if (PAISA_DIR / "main.ledger").exists():
+        subprocess.run(["ledger", "-f", str(PAISA_DIR / "main.ledger"), "balance"], stdout=subprocess.DEVNULL, check=True)
+        if cfg["general"].get("run_paisa_update", True):
+            subprocess.run(["paisa", "update"], cwd=str(PAISA_DIR), check=False)
+    commit_and_push_repo(cfg, f"fx: update ECB rates {dt.date.today().isoformat()} ({changed} entries)")
+
+
 def cmd_init(state: dict) -> None:
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not CONFIG_PATH.exists():
@@ -921,6 +1059,9 @@ def cmd_sync(cfg: dict, state: dict) -> None:
     tr_entries = sync_tr(cfg, state, seen_ids, legacy_counts)
     counts["traderepublic"] = append_entries(PAISA_DIR / "accounts" / "traderepublic.ledger", tr_entries)
 
+    fx_changed = sync_ecb_rates(cfg)
+    counts["ecb_fx"] = fx_changed
+
     print("Imported new transactions:", counts)
 
     subprocess.run(["ledger", "-f", str(PAISA_DIR / "main.ledger"), "balance"], stdout=subprocess.DEVNULL, check=True)
@@ -928,21 +1069,18 @@ def cmd_sync(cfg: dict, state: dict) -> None:
     if cfg["general"].get("run_paisa_update", True):
         subprocess.run(["paisa", "update"], cwd=str(PAISA_DIR), check=False)
 
-    if cfg["general"].get("auto_git_commit", True) and (PAISA_DIR / ".git").exists():
-        status = subprocess.run(["git", "-C", str(PAISA_DIR), "status", "--porcelain"], capture_output=True, text=True, check=True)
-        if status.stdout.strip():
-            subprocess.run(["git", "-C", str(PAISA_DIR), "add", "-A"], check=True)
-            msg = f"sync: {dt.date.today().isoformat()} (sp:{counts['sparkasse']} wise:{counts['wise']} tr:{counts['traderepublic']})"
-            subprocess.run(["git", "-C", str(PAISA_DIR), "commit", "-m", msg], check=True)
-            if cfg["general"].get("auto_git_push", True):
-                remotes = subprocess.run(["git", "-C", str(PAISA_DIR), "remote"], capture_output=True, text=True, check=True)
-                if remotes.stdout.strip():
-                    subprocess.run(["git", "-C", str(PAISA_DIR), "push"], check=False)
+    msg = f"sync: {dt.date.today().isoformat()} (sp:{counts['sparkasse']} wise:{counts['wise']} tr:{counts['traderepublic']} fx:{fx_changed})"
+    commit_and_push_repo(cfg, msg)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Bi-weekly automated sync for Paisa")
-    parser.add_argument("command", nargs="?", default="sync", choices=["init", "sync", "auth-sparkasse", "auth-wise", "auth-tr"])
+    parser.add_argument(
+        "command",
+        nargs="?",
+        default="sync",
+        choices=["init", "sync", "auth-sparkasse", "auth-wise", "auth-tr", "ecb-rates"],
+    )
     args = parser.parse_args()
 
     cfg = load_config()
@@ -969,6 +1107,8 @@ def main() -> None:
         if phone_no:
             cmd.extend(["--phone_no", phone_no])
         subprocess.run(cmd, check=True)
+    elif args.command == "ecb-rates":
+        cmd_ecb_rates(cfg)
     else:
         cmd_sync(cfg, state)
 
