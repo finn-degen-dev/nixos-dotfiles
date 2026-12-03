@@ -32,8 +32,7 @@ STATE_PATH = Path.home() / ".local" / "state" / "paisa-sync" / "state.json"
 ENABLE_BANKING_API = "https://api.enablebanking.com"
 WISE_API = "https://api.wise.com"
 
-DEFAULT_CONFIG = """\
-# Paths support $XDG_RUNTIME_DIR and other env vars (great for sops-nix)
+DEFAULT_CONFIG = r"""# Paths support ~, $HOME, and $XDG_RUNTIME_DIR (great for sops-nix)
 
 [general]
 lookback_days = 45
@@ -44,7 +43,7 @@ run_paisa_update = true
 [enable_banking]
 enabled = false
 application_id = ""
-private_key_path = "$XDG_RUNTIME_DIR/secrets/enablebanking_pem"
+private_key_path = "~/.config/sops-nix/secrets/enablebanking_pem"
 aspsp_name = "Sparkasse Nürnberg"
 aspsp_country = "DE"
 wise_aspsp_name = "Wise"
