@@ -1,11 +1,11 @@
-// Minimal mac-style top bar - workspace, devices, power, audio, battery, time
+// Minimal mac-style top bar - workspace, devices, network, power, audio, battery, time
 {
   "layer": "top",
   "position": "top",
   "height": 22,
   "modules-left": ["hyprland/workspaces"],
   "modules-center": [],
-  "modules-right": ["custom/bluetooth", "custom/usb", "custom/power", "pulseaudio", "battery", "clock"],
+  "modules-right": ["custom/bluetooth", "custom/usb", "custom/network", "custom/power", "pulseaudio", "battery", "clock"],
 
   "hyprland/workspaces": {
     "disable-scroll": true,
@@ -33,6 +33,15 @@
     "return-type": "json",
     "restart-interval": 5,
     "on-click": "python3 ~/.config/waybar/scripts/devices.py --usb-menu",
+    "tooltip": true
+  },
+
+  "custom/network": {
+    "exec": "exec python3 ~/.config/waybar/scripts/network.py --watch",
+    "return-type": "json",
+    "restart-interval": 5,
+    "on-click": "python3 ~/.config/waybar/scripts/network.py --menu",
+    "on-click-right": "alacritty --title 'Network Manager' -e nmtui",
     "tooltip": true
   },
 

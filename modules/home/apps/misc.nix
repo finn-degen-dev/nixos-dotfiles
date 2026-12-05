@@ -17,6 +17,19 @@ let
     '';
   };
 
+  captive-portal-open = pkgs.writeShellScriptBin "captive-portal-open" ''
+    PORTAL_URL="''${1:-http://detectportal.firefox.com/canonical.html}"
+    TMP_DIR="$(${pkgs.coreutils}/bin/mktemp -d "''${XDG_RUNTIME_DIR:-/tmp}/captive-portal.XXXXXX")"
+    trap '${pkgs.coreutils}/bin/rm -rf "$TMP_DIR"' EXIT
+    ${pkgs.google-chrome}/bin/google-chrome-stable \
+      --user-data-dir="$TMP_DIR" \
+      --class="captive-portal" \
+      --no-first-run \
+      --no-default-browser-check \
+      --no-proxy-server \
+      "$PORTAL_URL"
+  '';
+
   mkNvidiaOffload = { pkg, bins }:
     pkgs.symlinkJoin {
       name = "${pkg.pname or "app"}-nvidia";
@@ -24,7 +37,7 @@ let
       postBuild = ''
         ${lib.concatMapStringsSep "\n" (bin: ''
           if [ -e "$out/bin/${bin}" ]; then
-            target=$(readlink -f "$out/bin/${bin}")
+            target=$(readlink -f "$bin")
             rm -f "$out/bin/${bin}"
             {
               printf '#!%s -e\n' "${pkgs.runtimeShell}"
@@ -130,6 +143,8 @@ in
     zbar
     tesseract
     hyprpicker
+    zenity
+    captive-portal-open
     quickemu
     qemu-utils
     auto-editor

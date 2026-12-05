@@ -5,6 +5,10 @@
     enable = true;
     allowedTCPPorts = [ 22 53317 ];
     allowedUDPPorts = [ 53317 ];
+    # Allow router IGMP queries so Wi-Fi/LAN multicast (LocalSend 224.0.0.167) stays subscribed
+    extraInputRules = ''
+      ip protocol igmp accept
+    '';
     logRefusedPackets = true;
     logRefusedConnections = true;
   };

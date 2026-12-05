@@ -37,6 +37,7 @@ window#waybar {
 /* Uniform padding & single font-size across all right-side modules */
 #custom-bluetooth,
 #custom-usb,
+#custom-network,
 #custom-power,
 #pulseaudio,
 #battery {
@@ -47,6 +48,14 @@ window#waybar {
 #custom-usb.empty {
   padding: 0;
   margin: 0;
+}
+
+#custom-network.portal {
+  color: #d4a34b;
+}
+
+#custom-network.offline {
+  color: #8c8f9a;
 }
 
 #custom-power {

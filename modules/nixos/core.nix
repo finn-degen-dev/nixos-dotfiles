@@ -1,5 +1,41 @@
 { pkgs, config, lib, ... }:
 
+let
+  cloudflareCaptiveDns = pkgs.writeShellScript "cloudflare-captive-dns" ''
+    PATH="${lib.makeBinPath [ pkgs.coreutils pkgs.networkmanager pkgs.openresolv ]}"
+    ACTION="''${2:-}"
+    STATE="''${CONNECTIVITY_STATE:-}"
+
+    apply_cloudflare() {
+      printf 'nameserver 1.1.1.1\nnameserver 1.0.0.1\nnameserver 2606:4700:4700::1111\n' | resolvconf -a lo.cloudflare
+    }
+
+    clear_cloudflare() {
+      resolvconf -d lo.cloudflare -f >/dev/null 2>&1 || true
+    }
+
+    case "$ACTION" in
+      connectivity-change)
+        case "$STATE" in
+          FULL|full) apply_cloudflare ;;
+          *) clear_cloudflare ;;
+        esac
+        ;;
+      up)
+        clear_cloudflare
+        if [ "$(nmcli -g CONNECTIVITY general 2>/dev/null || true)" = "full" ]; then
+          apply_cloudflare
+        fi
+        ;;
+      down)
+        case "$(nmcli -t -f STATE general 2>/dev/null || true)" in
+          connected*) ;;
+          *) clear_cloudflare ;;
+        esac
+        ;;
+    esac
+  '';
+in
 {
   boot.loader.efi.canTouchEfiVariables = true;
   boot.kernelParams = [ ];
@@ -23,12 +59,24 @@
 
   networking.networkmanager = {
     enable = true;
+    settings = {
+      connectivity = {
+        uri = "http://nmcheck.gnome.org/check_network_status.txt";
+        response = "NetworkManager is online";
+        interval = 120;
+      };
+    };
+    dispatcherScripts = [
+      {
+        type = "basic";
+        source = cloudflareCaptiveDns;
+      }
+    ];
   };
 
   # Disable NetworkManager-wait-online to speed up boot (~5.5s saved)
   # Network will come up in background, apps can handle transient connectivity
   systemd.services.NetworkManager-wait-online.enable = false;
-  networking.nameservers = [ "1.1.1.1" "1.0.0.1" ];
   networking.nftables.enable = true;
 
   time.timeZone = "Europe/Berlin";
