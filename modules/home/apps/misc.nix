@@ -37,7 +37,7 @@ let
       postBuild = ''
         ${lib.concatMapStringsSep "\n" (bin: ''
           if [ -e "$out/bin/${bin}" ]; then
-            target=$(readlink -f "$bin")
+            target=$(readlink -f "$out/bin/${bin}")
             rm -f "$out/bin/${bin}"
             {
               printf '#!%s -e\n' "${pkgs.runtimeShell}"
@@ -60,6 +60,7 @@ let
             if [ -L "$desktop" ]; then
               cp --remove-destination "$(readlink -f "$desktop")" "$desktop"
             fi
+            chmod +w "$desktop"
             ${lib.concatMapStringsSep "\n" (bin: ''
               sed -i -E "s|^Exec=${pkg}/bin/${bin}|Exec=$out/bin/${bin}|g; s|^TryExec=${pkg}/bin/${bin}|TryExec=$out/bin/${bin}|g" "$desktop"
             '') bins}
