@@ -319,10 +319,87 @@ if os.path.exists(path):
       "$NPM_GLOBAL/bin/omniroute" run claude --model "$TARGET_MODEL"
     fi
   '';
+
+  claude-spark = pkgs.writeShellScriptBin "claude-spark" ''
+    ${omnirouteCommon}
+
+    SPARK_URL="''${SPARK_URL:-http://192.168.178.122:11434}"
+    TARGET_MODEL="''${SPARK_MODEL:-qwen3-coder-next:latest}"
+    CLAUDE_ARGS=()
+
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --fast)
+          TARGET_MODEL="flint:40b-a2b"
+          shift
+          ;;
+        --vision)
+          TARGET_MODEL="qwen3.6:35b-a3b-q8_0"
+          shift
+          ;;
+        --smart)
+          TARGET_MODEL="nemotron-3-super:120b"
+          shift
+          ;;
+        --model)
+          TARGET_MODEL="''${2:?Missing model argument}"
+          shift 2
+          ;;
+        --url)
+          SPARK_URL="''${2:?Missing URL argument}"
+          shift 2
+          ;;
+        --list)
+          echo "=== Available models on $SPARK_URL ==="
+          ${pkgs.curl}/bin/curl -fsS --max-time 3 "$SPARK_URL/api/tags" \
+            | ${pkgs.jq}/bin/jq -r '.models[] | "\(.name)\t\(.details.parameter_size // "?")\t\(.details.quantization_level // "?")"'
+          echo ""
+          echo "=== Currently loaded ==="
+          ${pkgs.curl}/bin/curl -fsS --max-time 3 "$SPARK_URL/api/ps" \
+            | ${pkgs.jq}/bin/jq -r '.models[]? | "\(.name)\tctx=\(.context_length // "?")"'
+          exit 0
+          ;;
+        *)
+          CLAUDE_ARGS+=("$1")
+          shift
+          ;;
+      esac
+    done
+
+    if ! ${pkgs.curl}/bin/curl -fsS --max-time 3 "$SPARK_URL/api/version" >/dev/null 2>&1; then
+      echo "Error: Cannot reach DGX Spark Ollama at $SPARK_URL" >&2
+      exit 1
+    fi
+
+    ensure_installed
+
+    CLAUDE_BIN="$(command -v claude || echo "$NPM_GLOBAL/bin/claude")"
+
+    export ANTHROPIC_BASE_URL="$SPARK_URL"
+    export ANTHROPIC_AUTH_TOKEN="ollama"
+    export ANTHROPIC_API_KEY=""
+    export ANTHROPIC_MODEL="$TARGET_MODEL"
+    export ANTHROPIC_DEFAULT_OPUS_MODEL="$TARGET_MODEL"
+    export ANTHROPIC_DEFAULT_SONNET_MODEL="$TARGET_MODEL"
+    export ANTHROPIC_DEFAULT_HAIKU_MODEL="$TARGET_MODEL"
+    export ANTHROPIC_SMALL_FAST_MODEL="$TARGET_MODEL"
+    export CLAUDE_CODE_SUBAGENT_MODEL="$TARGET_MODEL"
+    export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"
+    # Allow up to 10 minutes for cold-loading large models on the Spark
+    export API_TIMEOUT_MS="600000"
+
+    echo "Launching Claude Code via DGX Spark ($SPARK_URL -> $TARGET_MODEL)..."
+    if [ "''${#CLAUDE_ARGS[@]}" -gt 0 ]; then
+      exec "$CLAUDE_BIN" --model "$TARGET_MODEL" "''${CLAUDE_ARGS[@]}"
+    else
+      exec "$CLAUDE_BIN" --model "$TARGET_MODEL"
+    fi
+  '';
 in
 {
   home.packages = [
     claude-omni
+    claude-spark
     omniroute-sync-keys
     omniroute-best-setup
     pkgs.nodejs
