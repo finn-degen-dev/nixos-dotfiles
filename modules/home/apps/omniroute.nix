@@ -324,11 +324,15 @@ if os.path.exists(path):
     ${omnirouteCommon}
 
     SPARK_URL="''${SPARK_URL:-http://192.168.178.122:11434}"
-    TARGET_MODEL="''${SPARK_MODEL:-qwen3-coder-next:latest}"
+    TARGET_MODEL="''${SPARK_MODEL:-qwen3.6:35b-a3b-q8_0}"
     CLAUDE_ARGS=()
 
     while [ "$#" -gt 0 ]; do
       case "$1" in
+        --coder)
+          TARGET_MODEL="qwen3-coder-next:latest"
+          shift
+          ;;
         --fast)
           TARGET_MODEL="flint:40b-a2b"
           shift
