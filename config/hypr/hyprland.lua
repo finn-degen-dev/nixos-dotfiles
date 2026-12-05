@@ -74,6 +74,9 @@ hl.config({
 	animations = {
 		enabled = true,
 	},
+	misc = {
+		render_unfocused_fps = 30,
+	},
 })
 
 -- ----------------------------------------------------------------------------
@@ -152,6 +155,12 @@ hl.window_rule({
 	match = { class = "^(chiaki-ng)$" },
 	float = true,
 	center = true,
+})
+
+hl.window_rule({
+	name = "unity-editor",
+	match = { class = "^(Unity)$" },
+	render_unfocused = true,
 })
 
 -- ----------------------------------------------------------------------------
