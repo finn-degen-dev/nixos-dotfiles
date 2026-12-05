@@ -32,46 +32,55 @@ SKIP_PATTERNS = [
         r"bisect",
         r"nano-banana",
         r"gemma-",
+        r"nemotron-3-ultra",
     )
 ]
 
 GEMINI_PRIORITY_PATTERNS = [
     r"gemini-4-hydrogen",
-    r"gemini-4",
-    r"gemini-3\.1-pro",
-    r"gemini-3-pro",
     r"gemini-3\.8-flash",
     r"gemini-3(\.\d+)?-flash(?!-lite)",
-    r"gemini-2\.5-pro",
     r"gemini-2\.5-flash(?!-lite)",
-    r"gemini-.*-pro",
+    r"gemini-2\.5-pro",
+    r"gemini-4-neon",
+    r"gemini-4-carbon",
+    r"gemini-3\.5-flash-lite",
     r"gemini-.*-flash(?!-lite)",
+    r"gemini-.*-pro",
     r"gemini-.*-flash-lite",
 ]
 
 GEMINI_FAST_PATTERNS = [
+    r"gemini-4-hydrogen",
     r"gemini-3\.8-flash",
     r"gemini-3(\.\d+)?-flash(?!-lite)",
     r"gemini-2\.5-flash(?!-lite)",
+    r"gemini-3\.5-flash-lite",
     r"gemini-.*-flash(?!-lite)",
     r"gemini-.*-flash-lite",
 ]
 
 OPENROUTER_BACKUP_PATTERNS = [
-    r"google/gemini-2\.5-pro",
     r"google/gemini-2\.5-flash",
-    r"anthropic/claude-sonnet",
-    r"deepseek/deepseek-r1",
-    r"deepseek/deepseek-chat",
+    r"google/gemini-2\.5-pro",
     r"qwen/qwen3-coder",
+    r"deepseek/deepseek-chat",
+    r"deepseek/deepseek-r1",
+]
+
+GROQ_BACKUP_PATTERNS = [
+    r"qwen/qwen3-32b",
+    r"openai/gpt-oss-120b",
+    r"llama-3\.3-70b-versatile",
 ]
 
 NVIDIA_BACKUP_PATTERNS = [
-    r"deepseek-ai/deepseek-v3",
-    r"deepseek-ai/deepseek-r1",
+    r"z-ai/glm-5\.2",
+    r"z-ai/glm4\.7",
+    r"moonshotai/kimi-k2\.5",
     r"qwen/qwen3-coder",
-    r"nvidia/nemotron-3-ultra-550b-a55b",
-    r"meta/llama-3\.3-70b-instruct",
+    r"qwen/qwen3\.5-397b-a17b",
+    r"deepseek-ai/deepseek-v3",
 ]
 
 
@@ -90,6 +99,19 @@ def extract_json(raw: str) -> Any:
 
 
 def get_omniroute_token() -> str:
+    token_keys = (
+        "MANAGEMENT_TOKEN",
+        "OMNIROUTE_MANAGEMENT_TOKEN",
+        "OMNIROUTE_MANAGE_KEY",
+        "ADMIN_TOKEN",
+        "OMNIROUTE_API_KEY",
+        "API_KEY",
+    )
+    for k in token_keys:
+        v = os.environ.get(k, "").strip()
+        if v:
+            return v
+
     env_file = Path(os.environ.get("DATA_DIR") or (Path.home() / ".omniroute")) / ".env"
     if env_file.is_file():
         for raw in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -99,14 +121,7 @@ def get_omniroute_token() -> str:
             k, v = line.split("=", 1)
             k = k.strip()
             v = v.strip().strip('"').strip("'")
-            if k in (
-                "MANAGEMENT_TOKEN",
-                "OMNIROUTE_MANAGEMENT_TOKEN",
-                "OMNIROUTE_MANAGE_KEY",
-                "ADMIN_TOKEN",
-                "OMNIROUTE_API_KEY",
-                "API_KEY",
-            ) and v:
+            if k in token_keys and v:
                 return v
     return ""
 
@@ -248,7 +263,7 @@ def upsert_combo(port: int, token: str, name: str, strategy: str, models: list[s
     if combo_persisted(port, token, name):
         return True
 
-    for flag in ("--targets", "--models"):
+    for flag in ("--models", "--targets"):
         res = subprocess.run(
             ["omniroute", "combo", "create", name, "--strategy", strategy, flag, ",".join(models)],
             stdout=subprocess.DEVNULL,
@@ -275,6 +290,7 @@ def main() -> int:
         choices=["priority", "round-robin", "reset-aware", "lkgp", "fill-first", "auto"],
         help="Routing strategy for gemini-best (default: priority)",
     )
+    parser.add_argument("--no-doctor", action="store_true", help="Skip running omniroute doctor")
     args = parser.parse_args()
 
     token = get_omniroute_token()
@@ -284,40 +300,51 @@ def main() -> int:
     gemini_best_models = match_ranked(all_models, ("gemini/", "google/"), GEMINI_PRIORITY_PATTERNS, limit=6)
     gemini_fast_models = match_ranked(all_models, ("gemini/", "google/"), GEMINI_FAST_PATTERNS, limit=4)
 
-    if not gemini_best_models and ("gemini" in connected or not connected):
-        gemini_best_models = [
-            "gemini/gemini-4-hydrogen",
-            "gemini/gemini-3.1-pro",
-            "gemini/gemini-3.8-flash",
-            "gemini/gemini-2.5-pro",
-            "gemini/gemini-2.5-flash",
-        ]
-    if not gemini_fast_models and ("gemini" in connected or not connected):
-        gemini_fast_models = [
-            "gemini/gemini-3.8-flash",
-            "gemini/gemini-2.5-flash",
-        ]
+    if "gemini" in connected or not connected:
+        # Ensure current Gemini API IDs lead the chain even if the local catalog hasn't synced them yet.
+        for seed in reversed(["gemini/gemini-4-hydrogen", "gemini/gemini-3.8-flash"]):
+            if seed not in gemini_best_models:
+                gemini_best_models.insert(0, seed)
+        for fallback_seed in ("gemini/gemini-2.5-flash", "gemini/gemini-2.5-pro"):
+            if fallback_seed not in gemini_best_models:
+                gemini_best_models.append(fallback_seed)
+        gemini_best_models = gemini_best_models[:6]
+
+        for seed in reversed(["gemini/gemini-4-hydrogen", "gemini/gemini-3.8-flash"]):
+            if seed not in gemini_fast_models:
+                gemini_fast_models.insert(0, seed)
+        if "gemini/gemini-2.5-flash" not in gemini_fast_models:
+            gemini_fast_models.append("gemini/gemini-2.5-flash")
+        gemini_fast_models = gemini_fast_models[:4]
 
     or_backups = match_ranked(all_models, ("openrouter/", "open_router/"), OPENROUTER_BACKUP_PATTERNS, limit=3)
     if not or_backups and ("openrouter" in connected or "open_router" in connected):
         or_backups = [
-            "openrouter/google/gemini-2.5-pro",
             "openrouter/google/gemini-2.5-flash",
+            "openrouter/google/gemini-2.5-pro",
         ]
 
-    nv_backups = match_ranked(all_models, ("nvidia/", "nvidia_nim/"), NVIDIA_BACKUP_PATTERNS, limit=3)
+    groq_backups = match_ranked(all_models, ("groq/",), GROQ_BACKUP_PATTERNS, limit=2)
+    if not groq_backups and "groq" in connected:
+        groq_backups = [
+            "groq/qwen/qwen3-32b",
+            "groq/llama-3.3-70b-versatile",
+        ]
+
+    nv_backups = match_ranked(all_models, ("nvidia/", "nvidia_nim/"), NVIDIA_BACKUP_PATTERNS, limit=2)
     if not nv_backups and ("nvidia" in connected or "nvidia_nim" in connected):
         nv_backups = [
-            "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
+            "nvidia/z-ai/glm-5.2",
+            "nvidia/moonshotai/kimi-k2.5",
         ]
 
     best_chain: list[str] = []
-    for m in gemini_best_models + or_backups + nv_backups:
+    for m in gemini_best_models + or_backups + groq_backups + nv_backups:
         if m not in best_chain:
             best_chain.append(m)
 
     fast_chain: list[str] = []
-    for m in gemini_fast_models + or_backups[:1] + nv_backups[:1]:
+    for m in gemini_fast_models + groq_backups[:1] + or_backups[:1] + nv_backups[:1]:
         if m not in fast_chain:
             fast_chain.append(m)
 
@@ -334,14 +361,15 @@ def main() -> int:
         for idx, m in enumerate(best_chain, start=1):
             print(f"  {idx}. {m}")
     else:
-        print("Warning: Could not persist 'gemini-best' via API/CLI; falling back to 'auto/coding'.", file=sys.stderr)
+        print("Warning: Could not persist 'gemini-best' via API/CLI.", file=sys.stderr)
 
     if ok_fast and fast_chain:
         print("Configured combo 'gemini-fast' (strategy=round-robin):")
         for idx, m in enumerate(fast_chain, start=1):
             print(f"  {idx}. {m}")
 
-    subprocess.run(["omniroute", "doctor"], check=False)
+    if not args.no_doctor:
+        subprocess.run(["omniroute", "doctor"], check=False)
     return 0
 
 

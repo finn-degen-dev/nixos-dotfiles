@@ -66,6 +66,46 @@ sys.exit(1)
 ' "$target"
     }
 
+    combo_needs_refresh() {
+      local target="$1"
+      ${pkgs.python3}/bin/python3 -c '
+import json, subprocess, sys
+target = sys.argv[1]
+for cmd in (["omniroute", "combo", "list", "--json"], ["omniroute", "combos", "list", "--json"]):
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    out = res.stdout or ""
+    if res.returncode != 0:
+        continue
+    idx_obj = out.find("{")
+    idx_arr = out.find("[")
+    starts = [i for i in (idx_obj, idx_arr) if i != -1]
+    if not starts:
+        continue
+    try:
+        data = json.JSONDecoder().raw_decode(out[min(starts):])[0]
+        items = data if isinstance(data, list) else (data.get("combos") or data.get("data") or data.get("items") or [])
+        for c in items:
+            if not isinstance(c, dict) or c.get("name") != target:
+                continue
+            models = c.get("models") or []
+            if not models:
+                sys.exit(0)
+            model_ids = [
+                (m.get("model") if isinstance(m, dict) else str(m))
+                for m in models
+            ]
+            has_gemini = any(mid.startswith(("gemini/", "google/")) for mid in model_ids)
+            has_stale = any(("nemotron-3-ultra" in mid or "gemini-3.1-pro" in mid) for mid in model_ids)
+            if has_gemini and not has_stale:
+                sys.exit(1)
+            sys.exit(0)
+        sys.exit(0)
+    except Exception:
+        pass
+sys.exit(0)
+' "$target"
+    }
+
     stop_server() {
       local pids pid
       pids="$(server_pids)"
@@ -253,15 +293,15 @@ if os.path.exists(path):
       "${omniroute-sync-keys}/bin/omniroute-sync-keys" --if-changed --no-test
     fi
 
-    if [ "$FORCE_SETUP" -eq 1 ] || ! has_combo "gemini-best"; then
-      "${omniroute-best-setup}/bin/omniroute-best-setup" || true
+    if [ "$FORCE_SETUP" -eq 1 ] || combo_needs_refresh "gemini-best"; then
+      "${omniroute-best-setup}/bin/omniroute-best-setup" --no-doctor || true
     fi
 
     if [ -z "$TARGET_MODEL" ]; then
       if has_combo "gemini-best"; then
         TARGET_MODEL="gemini-best"
       else
-        TARGET_MODEL="auto/coding"
+        TARGET_MODEL="gemini/gemini-4-hydrogen"
       fi
     fi
 
