@@ -15,6 +15,7 @@
     ./modules/home/desktop/vicinae.nix
     ./modules/home/desktop/nvim.nix
     ./modules/home/desktop/environment.nix
+    ./modules/home/desktop/input-method.nix
 
     ./modules/home/terminal/git.nix
     ./modules/home/terminal/bash.nix

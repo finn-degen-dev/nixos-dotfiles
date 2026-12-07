@@ -111,6 +111,8 @@ hl.on("hyprland.start", function()
 	hl.exec_cmd("vicinae server")
 	hl.exec_cmd("waybar")
 	hl.exec_cmd("hypridle")
+	hl.exec_cmd("hyprsunset")
+	hl.exec_cmd("fcitx5 -d -r")
 	hl.exec_cmd("comms-scratchpad")
 end)
 
@@ -132,6 +134,14 @@ hl.window_rule({
 	workspace = "special:music silent",
 	float = true,
 	size = "80% 80%",
+	center = true,
+})
+
+hl.window_rule({
+	name = "ramble",
+	match = { class = "^(ramble)$" },
+	float = true,
+	size = "55% 45%",
 	center = true,
 })
 
@@ -183,6 +193,7 @@ hl.bind(mainMod .. " + grave", hl.dsp.workspace.toggle_special("comms"))
 hl.bind(mainMod .. " + P", hl.dsp.exec_cmd("music-toggle"))
 
 -- Tools & Scripts
+hl.bind(mainMod .. " + R", hl.dsp.exec_cmd("alacritty --class ramble --title 'Voice Ramble' -e ramble"))
 hl.bind(mainMod .. " + B", hl.dsp.exec_cmd("bash ~/.config/vicinae/scripts/power-mode.sh --toggle"))
 hl.bind(mainMod .. " + SHIFT + E", hl.dsp.exec_cmd("bash ~/.config/vicinae/scripts/power-mode.sh"))
 hl.bind(mainMod .. " + SHIFT + P", hl.dsp.exec_cmd("bash ~/.config/vicinae/scripts/display-mode.sh"))

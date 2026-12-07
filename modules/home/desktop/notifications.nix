@@ -1,4 +1,4 @@
-{ pkgs, palette, ... }:
+{ pkgs, lib, palette, ... }:
 
 let
   c = palette.colors;
@@ -18,6 +18,18 @@ in
       layer = "overlay";
     };
   };
+
+  services.batsignal = {
+    enable = true;
+    extraArgs = [
+      "-w" "15"
+      "-c" "8"
+      "-d" "3"
+      "-D" "systemctl suspend"
+    ];
+  };
+
+  systemd.user.services.batsignal.Install.WantedBy = lib.mkForce [ "default.target" ];
 
   home.packages = with pkgs; [
     libnotify

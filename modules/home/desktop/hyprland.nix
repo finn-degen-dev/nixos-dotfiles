@@ -25,6 +25,7 @@ in
     waybar
     hypridle
     hyprlock
+    hyprsunset
     hypridle-battery-suspend
   ];
 

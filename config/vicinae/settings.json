@@ -12,6 +12,7 @@
    "$schema": "https://vicinae.com/schemas/config.json",
    "providers": {
       "@dagimg-dot/store.vicinae.wifi-commander": {
+         "enabled": false,
          "preferences": {
             "network-cli-tool": "nmcli"
          }

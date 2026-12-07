@@ -45,6 +45,8 @@ in
     editor = false;
   };
 
+  zramSwap.enable = true;
+
   hardware.uinput.enable = true;
   boot.kernelModules = [ "uinput" ];
 
@@ -88,6 +90,11 @@ in
   services.upower.enable = true;
   services.power-profiles-daemon.enable = true;
   services.thermald.enable = true;
+  services.logind.settings.Login = {
+    HandleLidSwitch = "suspend";
+    HandleLidSwitchExternalPower = "ignore";
+    HandleLidSwitchDocked = "ignore";
+  };
   powerManagement.powertop = {
     enable = true;
     # Re-apply USB power/control rules after powertop --auto-tune overrides them at boot
@@ -108,11 +115,6 @@ in
     wget git pciutils lshw tree calibre wireguard-tools proton-vpn gtk3
     libsmbios
     mcp-nixos
-    # Wrapper for passwordless nixos-rebuild (uses current system's nixos-rebuild)
-    (writeShellScriptBin "nixos-rebuild-claude" ''
-      #!/usr/bin/env sh
-      exec /run/current-system/sw/bin/nixos-rebuild switch --flake /home/boredvoidater/nixos-dotfiles#nixos-btw "$@"
-    '')
   ];
 
   networking.firewall.checkReversePath = "loose";
@@ -151,16 +153,6 @@ in
       commands = [
         {
           command = "${pkgs.libsmbios}/bin/smbios-battery-ctl";
-          options = [ "NOPASSWD" ];
-        }
-        {
-          # Allow passwordless nixos-rebuild via wrapper script (stable path)
-          command = "/run/current-system/sw/bin/nixos-rebuild-claude";
-          options = [ "NOPASSWD" ];
-        }
-        {
-          # Allow passwordless nix-env for profile switching
-          command = "${pkgs.nix}/bin/nix-env";
           options = [ "NOPASSWD" ];
         }
       ];

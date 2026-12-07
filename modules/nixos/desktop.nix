@@ -14,6 +14,16 @@ let
         ${pkgs.coreutils}/bin/chmod 664 "$f"
       fi
     done
+
+    # Wake Waybar's power-mode watcher immediately on AC plug/unplug events
+    for pid_file in /run/user/*/waybar-watches/power.pid; do
+      if [ -r "$pid_file" ]; then
+        pid=$(${pkgs.coreutils}/bin/cat "$pid_file" 2>/dev/null || true)
+        if [ -n "$pid" ]; then
+          kill -USR1 "$pid" 2>/dev/null || true
+        fi
+      fi
+    done
   '';
 
   cleanupGvfsMounts = pkgs.writeShellScript "cleanup-gvfs-mounts" ''
