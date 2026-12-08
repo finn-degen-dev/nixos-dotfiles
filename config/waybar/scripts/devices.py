@@ -4,9 +4,11 @@ import json
 import os
 import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 USER = os.environ.get("USER", "")
@@ -840,7 +842,62 @@ def output_usb() -> None:
     print(build_usb_payload())
 
 
-def watch_loop(builder, pid_name: str, normal_interval: float, saver_interval: float = 60.0) -> None:
+def start_monitors(monitor_cmds: list[list[str]]) -> list[tuple[subprocess.Popen, int]]:
+    monitors: list[tuple[subprocess.Popen, int]] = []
+    for cmd in monitor_cmds:
+        if not cmd or not shutil.which(cmd[0]):
+            continue
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            if proc.stdout is None:
+                proc.terminate()
+                continue
+            fd = proc.stdout.fileno()
+            os.set_blocking(fd, False)
+            monitors.append((proc, fd))
+        except OSError:
+            pass
+    return monitors
+
+
+def drain_monitors(
+    rlist: list[int],
+    r_fd: int,
+    monitors: list[tuple[subprocess.Popen, int]],
+) -> list[tuple[subprocess.Popen, int]]:
+    if r_fd in rlist:
+        try:
+            os.read(r_fd, 4096)
+        except BlockingIOError:
+            pass
+
+    alive: list[tuple[subprocess.Popen, int]] = []
+    for proc, fd in monitors:
+        if fd in rlist:
+            try:
+                data = os.read(fd, 4096)
+                if not data and proc.poll() is not None:
+                    continue
+            except BlockingIOError:
+                pass
+            except OSError:
+                continue
+        alive.append((proc, fd))
+    return alive
+
+
+def watch_loop(
+    builder,
+    pid_name: str,
+    normal_interval: float,
+    saver_interval: float = 60.0,
+    monitor_cmds: list[list[str]] | None = None,
+) -> None:
     runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
     watch_dir = runtime_dir / "waybar-watches"
     watch_dir.mkdir(parents=True, exist_ok=True)
@@ -862,6 +919,7 @@ def watch_loop(builder, pid_name: str, normal_interval: float, saver_interval: f
     signal.signal(signal.SIGTERM, stop_handler)
     signal.signal(signal.SIGINT, stop_handler)
 
+    monitors = start_monitors(monitor_cmds or [])
     last_payload: str | None = None
     try:
         while running:
@@ -870,18 +928,35 @@ def watch_loop(builder, pid_name: str, normal_interval: float, saver_interval: f
                 print(payload, flush=True)
                 last_payload = payload
 
-            interval = saver_interval if is_power_saver() else normal_interval
+            interval = saver_interval if (monitors or is_power_saver()) else normal_interval
+            fds = [r_fd] + [fd for _, fd in monitors]
             try:
-                rlist, _, _ = select.select([r_fd], [], [], interval)
+                rlist, _, _ = select.select(fds, [], [], interval)
             except InterruptedError:
                 rlist = []
+
             if rlist:
-                try:
-                    os.read(r_fd, 4096)
-                except BlockingIOError:
-                    pass
+                monitors = drain_monitors(rlist, r_fd, monitors)
+                # Coalesce bursts of DBus/udev events into a single refresh
+                deadline = time.monotonic() + 0.6
+                while running and time.monotonic() < deadline:
+                    fds = [r_fd] + [fd for _, fd in monitors]
+                    try:
+                        more, _, _ = select.select(fds, [], [], 0.15)
+                    except InterruptedError:
+                        break
+                    if not more:
+                        break
+                    monitors = drain_monitors(more, r_fd, monitors)
     finally:
         signal.set_wakeup_fd(-1)
+        for proc, _ in monitors:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
         for fd in (r_fd, w_fd):
             try:
                 os.close(fd)
@@ -1117,9 +1192,34 @@ def main() -> None:
     elif arg == "--usb":
         output_usb()
     elif arg == "--watch-bluetooth":
-        watch_loop(build_bluetooth_payload, "bt", normal_interval=5.0, saver_interval=60.0)
+        watch_loop(
+            build_bluetooth_payload,
+            "bt",
+            normal_interval=5.0,
+            saver_interval=60.0,
+            monitor_cmds=[
+                ["gdbus", "monitor", "--system", "--dest", "org.bluez"],
+                ["gdbus", "monitor", "--system", "--dest", "org.freedesktop.UPower"],
+            ],
+        )
     elif arg == "--watch-usb":
-        watch_loop(build_usb_payload, "usb", normal_interval=3.0, saver_interval=60.0)
+        watch_loop(
+            build_usb_payload,
+            "usb",
+            normal_interval=3.0,
+            saver_interval=60.0,
+            monitor_cmds=[
+                [
+                    "udevadm",
+                    "monitor",
+                    "--udev",
+                    "--subsystem-match=usb",
+                    "--subsystem-match=block",
+                    "--subsystem-match=power_supply",
+                ],
+                ["gdbus", "monitor", "--system", "--dest", "org.freedesktop.UPower"],
+            ],
+        )
     elif arg == "--bt-toggle":
         toggle_bluetooth()
     elif arg == "--bt-menu":

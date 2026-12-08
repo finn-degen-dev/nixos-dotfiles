@@ -17,14 +17,24 @@ export PATH="/run/current-system/sw/bin:/etc/profiles/per-user/$USER/bin:$PATH"
 
 STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/power-mode"
 WATCH_DIR="${XDG_RUNTIME_DIR:-/tmp}/waybar-watches"
-NO_TURBO_FILE="/sys/devices/system/cpu/intel_pstate/no_turbo"
 mkdir -p "$STATE_DIR"
 
 get_profile() {
-  if command -v powerprofilesctl >/dev/null 2>&1; then
+  if command -v tlpctl >/dev/null 2>&1; then
+    tlpctl get 2>/dev/null || echo "balanced"
+  elif command -v powerprofilesctl >/dev/null 2>&1; then
     powerprofilesctl get 2>/dev/null || echo "balanced"
   else
     echo "balanced"
+  fi
+}
+
+set_profile() {
+  local profile="$1"
+  if command -v tlpctl >/dev/null 2>&1; then
+    tlpctl set "$profile" 2>/dev/null || true
+  elif command -v powerprofilesctl >/dev/null 2>&1; then
+    powerprofilesctl set "$profile" 2>/dev/null || true
   fi
 }
 
@@ -88,7 +98,7 @@ notify_watchers() {
 
 enter_power_saver_extras() {
   local prev_mode="$1"
-  local cur_bright kbd_dev cur_kbd cur_turbo
+  local cur_bright kbd_dev cur_kbd
 
   if [ "$prev_mode" != "power-saver" ] && command -v brightnessctl >/dev/null 2>&1; then
     cur_bright=$(brightnessctl -m 2>/dev/null | awk -F, '{print $4}' | tr -d '%')
@@ -108,12 +118,6 @@ enter_power_saver_extras() {
       fi
     fi
 
-    if [ -w "$NO_TURBO_FILE" ]; then
-      cur_turbo=$(cat "$NO_TURBO_FILE" 2>/dev/null || echo 0)
-      echo "$cur_turbo" > "$STATE_DIR/prev_no_turbo"
-      printf "1" > "$NO_TURBO_FILE" 2>/dev/null || true
-    fi
-
     if command -v bluetoothctl >/dev/null 2>&1; then
       if bluetoothctl show 2>/dev/null | grep -q "Powered: yes"; then
         if [ -z "$(bluetoothctl devices Connected 2>/dev/null)" ]; then
@@ -127,7 +131,7 @@ enter_power_saver_extras() {
 
 leave_power_saver_extras() {
   local prev_mode="$1"
-  local prev_bright kbd_dev prev_kbd prev_turbo
+  local prev_bright kbd_dev prev_kbd
 
   if [ "$prev_mode" = "power-saver" ] && [ -f "$STATE_DIR/prev_brightness" ] && command -v brightnessctl >/dev/null 2>&1; then
     prev_bright=$(cat "$STATE_DIR/prev_brightness")
@@ -143,16 +147,6 @@ leave_power_saver_extras() {
     kbd_dev=$(get_kbd_backlight_dev)
     if [ -n "$kbd_dev" ] && [ -n "$prev_kbd" ]; then
       brightnessctl -q -d "$kbd_dev" set "$prev_kbd" 2>/dev/null || true
-    fi
-  fi
-
-  if [ -w "$NO_TURBO_FILE" ]; then
-    if [ -f "$STATE_DIR/prev_no_turbo" ]; then
-      prev_turbo=$(cat "$STATE_DIR/prev_no_turbo" 2>/dev/null || echo 0)
-      rm -f "$STATE_DIR/prev_no_turbo"
-      printf "%s" "$prev_turbo" > "$NO_TURBO_FILE" 2>/dev/null || true
-    elif [ "$prev_mode" = "power-saver" ]; then
-      printf "0" > "$NO_TURBO_FILE" 2>/dev/null || true
     fi
   fi
 
@@ -281,9 +275,7 @@ apply_mode() {
     rm -f "$STATE_DIR/manual_override"
     echo "wall-plugged" > "$STATE_DIR/mode"
     echo "wall-plugged" > "$STATE_DIR/effective_mode"
-    if command -v powerprofilesctl >/dev/null 2>&1; then
-      powerprofilesctl set balanced 2>/dev/null || true
-    fi
+    set_profile balanced
     set_charge_bypass 1
     if command -v hyprctl >/dev/null 2>&1; then
       hyprctl eval 'hl.config({ decoration = { blur = { enabled = true }, shadow = { enabled = true } }, animations = { enabled = true } })' >/dev/null 2>&1
@@ -308,10 +300,7 @@ apply_mode() {
   fi
 
   set_charge_bypass 0
-
-  if command -v powerprofilesctl >/dev/null 2>&1; then
-    powerprofilesctl set "$target" 2>/dev/null || true
-  fi
+  set_profile "$target"
 
   case "$target" in
     power-saver)
@@ -398,29 +387,52 @@ print_status_json() {
 watch_status() {
   mkdir -p "$WATCH_DIR"
   local pid_file="$WATCH_DIR/power.pid"
+  local fifo="$WATCH_DIR/power.fifo.$$"
   printf '%s\n' "$$" > "$pid_file"
+  rm -f "$fifo"
+  mkfifo "$fifo"
+  exec 3<>"$fifo"
 
-  local wake_pid=""
-  trap 'if [ -n "$wake_pid" ]; then kill "$wake_pid" 2>/dev/null || true; fi' USR1
-  trap 'if [ -n "$wake_pid" ]; then kill "$wake_pid" 2>/dev/null || true; fi; [ "$(cat "$pid_file" 2>/dev/null || true)" = "$$" ] && rm -f "$pid_file"; exit 0' INT TERM
+  local mon_pids=()
+  if command -v udevadm >/dev/null 2>&1; then
+    udevadm monitor --udev --subsystem-match=power_supply 2>/dev/null >&3 &
+    mon_pids+=($!)
+  fi
+  if command -v gdbus >/dev/null 2>&1; then
+    gdbus monitor --system --dest org.freedesktop.UPower.PowerProfiles 2>/dev/null >&3 &
+    mon_pids+=($!)
+  fi
 
-  local last_json="" cur_json mode delay
+  cleanup_watch() {
+    local p
+    for p in "${mon_pids[@]}"; do
+      kill "$p" 2>/dev/null || true
+    done
+    exec 3>&- 2>/dev/null || true
+    rm -f "$fifo"
+    [ "$(cat "$pid_file" 2>/dev/null || true)" = "$$" ] && rm -f "$pid_file"
+  }
+
+  trap 'printf "\n" >&3 2>/dev/null || true' USR1
+  trap 'cleanup_watch; exit 0' INT TERM EXIT
+
+  local last_json="" cur_json _line delay
   while true; do
     cur_json=$(print_status_json)
     if [ "$cur_json" != "$last_json" ]; then
       printf '%s\n' "$cur_json"
       last_json="$cur_json"
     fi
-    mode=$(get_effective_mode)
-    if [ "$mode" = "power-saver" ]; then
+    if [ ${#mon_pids[@]} -gt 0 ]; then
+      delay=60
+    elif [ "$(get_effective_mode)" = "power-saver" ]; then
       delay=60
     else
       delay=5
     fi
-    sleep "$delay" &
-    wake_pid=$!
-    wait "$wake_pid" 2>/dev/null || true
-    wake_pid=""
+    if read -r -t "$delay" _line <&3; then
+      while read -r -t 0.15 _line <&3; do :; done
+    fi
   done
 }
 

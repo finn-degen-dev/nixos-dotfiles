@@ -106,7 +106,9 @@ hl.on("hyprland.start", function()
 	hl.exec_cmd(
 		"dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_RUNTIME_DIR GTK_THEME XCURSOR_THEME XCURSOR_SIZE QT_QPA_PLATFORMTHEME"
 	)
-	hl.exec_cmd("waypaper --restore")
+	hl.exec_cmd(
+		"sh -c 'awww query >/dev/null 2>&1 || awww-daemon & i=0; while ! awww query >/dev/null 2>&1 && [ $i -lt 20 ]; do sleep 0.1; i=$((i + 1)); done; waypaper --restore'"
+	)
 	hl.exec_cmd("polkit-gnome-agent")
 	hl.exec_cmd("vicinae server")
 	hl.exec_cmd("waybar")

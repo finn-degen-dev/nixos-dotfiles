@@ -86,21 +86,40 @@ in
   hardware.enableRedistributableFirmware = true;
   hardware.rtl-sdr.enable = true;
 
-  # Power management and thermal tuning
+  # Power management and thermal tuning (TLP + tlp-pd replaces power-profiles-daemon & powertop)
   services.upower.enable = true;
-  services.power-profiles-daemon.enable = true;
+  services.power-profiles-daemon.enable = false;
+  services.tlp = {
+    enable = true;
+    pd.enable = true;
+    settings = {
+      TLP_AUTO_SWITCH = 0;
+      TLP_PROFILE_DEFAULT = "BAL";
+      PLATFORM_PROFILE_ON_AC = "performance";
+      PLATFORM_PROFILE_ON_BAT = "balanced";
+      PLATFORM_PROFILE_ON_SAV = "low-power";
+      CPU_ENERGY_PERF_POLICY_ON_AC = "balance_performance";
+      CPU_ENERGY_PERF_POLICY_ON_BAT = "balance_power";
+      CPU_ENERGY_PERF_POLICY_ON_SAV = "power";
+      CPU_BOOST_ON_AC = 1;
+      CPU_BOOST_ON_BAT = 1;
+      CPU_BOOST_ON_SAV = 0;
+      CPU_HWP_DYN_BOOST_ON_AC = 1;
+      CPU_HWP_DYN_BOOST_ON_BAT = 1;
+      CPU_HWP_DYN_BOOST_ON_SAV = 0;
+      WIFI_PWR_ON_AC = "off";
+      WIFI_PWR_ON_BAT = "on";
+      SOUND_POWER_SAVE_ON_AC = 0;
+      SOUND_POWER_SAVE_ON_BAT = 1;
+      USB_AUTOSUSPEND = 0;
+      RESTORE_THRESHOLDS_ON_BAT = 1;
+    };
+  };
   services.thermald.enable = true;
   services.logind.settings.Login = {
     HandleLidSwitch = "suspend";
     HandleLidSwitchExternalPower = "ignore";
     HandleLidSwitchDocked = "ignore";
-  };
-  powerManagement.powertop = {
-    enable = true;
-    # Re-apply USB power/control rules after powertop --auto-tune overrides them at boot
-    postStart = ''
-      ${lib.getExe' config.systemd.package "udevadm"} trigger -c change -s usb
-    '';
   };
 
   services.udev.extraRules = ''
@@ -149,6 +168,7 @@ in
     XDG_CURRENT_DESKTOP = "Hyprland";
     XDG_SESSION_TYPE = "wayland";
     XDG_SESSION_DESKTOP = "Hyprland";
+    NIXOS_OZONE_WL = "1";
   };
 
   # Support precompiled dynamically linked binaries (e.g. unity-cli, external sidecars)

@@ -19,7 +19,7 @@ let
 in
 {
   home.packages = with pkgs; [
-    swaybg
+    awww
     waypaper
     wl-clipboard
     waybar
@@ -42,7 +42,7 @@ folder = ~/Pictures
 monitors = All
 wallpaper = ~/Pictures/wallpaper.jpg
 show_path_in_tooltip = True
-backend = swaybg
+backend = awww
 fill = fill
 sort = name
 color = ${palette.colors.base}
@@ -53,7 +53,14 @@ show_gifs_only = False
 zen_mode = False
 post_command = cp -f "$wallpaper" /var/lib/wallpaper/current && chmod 644 /var/lib/wallpaper/current
 number_of_columns = 3
+swww_transition_type = any
+swww_transition_step = 63
+swww_transition_angle = 0
+swww_transition_duration = 1
+swww_transition_fps = 60
 EOF
+    elif ${pkgs.gnugrep}/bin/grep -q '^backend = swaybg$' "$WAYPAPER_CONF"; then
+      ${pkgs.gnused}/bin/sed -i 's/^backend = swaybg$/backend = awww/' "$WAYPAPER_CONF"
     fi
     if [ -d /var/lib/wallpaper ] && [ ! -e /var/lib/wallpaper/current ] && [ -f "${config.home.homeDirectory}/Pictures/wallpaper.jpg" ]; then
       cp -f "${config.home.homeDirectory}/Pictures/wallpaper.jpg" /var/lib/wallpaper/current

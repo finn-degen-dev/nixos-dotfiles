@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 USER = os.environ.get("USER", "")
@@ -275,11 +276,28 @@ def watch_loop() -> None:
         ["nmcli", "monitor"],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        text=True,
+        bufsize=0,
     )
     mon_fd = mon.stdout.fileno() if mon.stdout else None
     if mon_fd is not None:
         os.set_blocking(mon_fd, False)
+
+    def drain_ready(ready_fds: list[int]) -> None:
+        nonlocal mon_fd
+        if r_fd in ready_fds:
+            try:
+                os.read(r_fd, 4096)
+            except BlockingIOError:
+                pass
+        if mon_fd is not None and mon_fd in ready_fds:
+            try:
+                data = os.read(mon_fd, 4096)
+                if not data and mon.poll() is not None:
+                    mon_fd = None
+            except BlockingIOError:
+                pass
+            except OSError:
+                mon_fd = None
 
     last_payload: str | None = None
     try:
@@ -289,25 +307,26 @@ def watch_loop() -> None:
                 print(payload, flush=True)
                 last_payload = payload
 
-            interval = 60.0 if is_power_saver() else 15.0
+            interval = 60.0 if (mon_fd is not None or is_power_saver()) else 15.0
             fds = [r_fd] + ([mon_fd] if mon_fd is not None else [])
             try:
                 rlist, _, _ = select.select(fds, [], [], interval)
             except InterruptedError:
                 rlist = []
 
-            if r_fd in rlist:
-                try:
-                    os.read(r_fd, 4096)
-                except BlockingIOError:
-                    pass
-            if mon_fd is not None and mon_fd in rlist:
-                try:
-                    data = os.read(mon_fd, 4096)
-                    if not data and mon.poll() is not None:
-                        mon_fd = None
-                except BlockingIOError:
-                    pass
+            if rlist:
+                drain_ready(rlist)
+                # Coalesce rapid nmcli monitor state transitions into a single refresh
+                deadline = time.monotonic() + 0.6
+                while running and time.monotonic() < deadline:
+                    fds = [r_fd] + ([mon_fd] if mon_fd is not None else [])
+                    try:
+                        more, _, _ = select.select(fds, [], [], 0.15)
+                    except InterruptedError:
+                        break
+                    if not more:
+                        break
+                    drain_ready(more)
     finally:
         signal.set_wakeup_fd(-1)
         if mon.poll() is None:

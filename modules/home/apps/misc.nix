@@ -153,6 +153,7 @@ in
     brightnessctl
     wireplumber
     gsettings-desktop-schemas
+    glib
     pamixer
     xfconf
     bluetui
