@@ -29,9 +29,14 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.lanzaboote.follows = "lanzaboote";
     };
+
+    nix-index-database = {
+      url = "github:nix-community/nix-index-database";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs, home-manager, sops-nix, nix-flatpak, vicinae, ytm-player, lanzaboote, eacnix, ... }:
+  outputs = { self, nixpkgs, home-manager, sops-nix, nix-flatpak, vicinae, ytm-player, lanzaboote, eacnix, nix-index-database, ... }:
     let
       system = "x86_64-linux";
       meta = import ./lib/meta.nix;
@@ -112,7 +117,7 @@
               home-manager = {
                 useGlobalPkgs = true;
                 useUserPackages = true;
-                extraSpecialArgs = { inherit sops-nix vicinae ytm-player meta palette; };
+                extraSpecialArgs = { inherit sops-nix vicinae ytm-player nix-index-database meta palette; };
                 users.${meta.username} = import ./home.nix;
                 backupFileExtension = "backup";
               };

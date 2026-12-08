@@ -84,6 +84,7 @@ in
   time.timeZone = "Europe/Berlin";
 
   hardware.enableRedistributableFirmware = true;
+  services.fwupd.enable = true;
   hardware.rtl-sdr.enable = true;
 
   # Power management and thermal tuning (TLP + tlp-pd replaces power-profiles-daemon & powertop)
@@ -151,6 +152,9 @@ in
 
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
   nix.optimise.automatic = true;
+
+  # Handled by nix-index-database in Home Manager
+  programs.command-not-found.enable = false;
 
   programs.nh = {
     enable = true;

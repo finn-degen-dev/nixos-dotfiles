@@ -26,6 +26,13 @@
     };
   };
 
+  programs.nix-index = {
+    enable = true;
+    enableBashIntegration = true;
+  };
+
+  programs.nix-index-database.comma.enable = true;
+
   home.packages = with pkgs; [
     ripgrep
     fd

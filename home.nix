@@ -1,9 +1,10 @@
-{ config, pkgs, sops-nix, vicinae, meta, ... }:
+{ config, pkgs, sops-nix, vicinae, nix-index-database, meta, ... }:
 
 {
   imports = [
     vicinae.homeManagerModules.default
     sops-nix.homeManagerModules.sops
+    nix-index-database.homeModules.default
 
     ./modules/home/dotfiles-path.nix
     ./modules/home/sops.nix
