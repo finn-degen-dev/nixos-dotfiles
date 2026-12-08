@@ -27,6 +27,9 @@
       },
       "applications": {
          "entrypoints": {
+            "chinese365": {
+               "alias": "chinese"
+            },
             "moe.karaokes.mugen": {
                "alias": "karaoke"
             },

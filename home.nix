@@ -49,6 +49,7 @@
     ./modules/home/apps/yt-radar.nix
     ./modules/home/apps/storage.nix
     ./modules/home/apps/video-pipeline/default.nix
+    ./modules/home/apps/chinese365/default.nix
   ];
 
   home.username = meta.username;

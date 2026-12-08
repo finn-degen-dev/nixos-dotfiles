@@ -1,0 +1,1096 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Chinese 365</title>
+  <style>
+    :root {
+      --base: #0d0e11;
+      --mantle: #131418;
+      --crust: #090a0d;
+      --surface0: #18191e;
+      --surface1: #27282f;
+      --surface2: #3a3c48;
+      --border: #27282f;
+      --overlay0: #5a5c66;
+      --overlay1: #8c8f9a;
+      --text: #e6e6ea;
+      --subtext0: #b5b7c0;
+      --accent: #4c50bc;
+      --accent-hover: #5b5fce;
+      --red: #e05555;
+      --green: #3bb36a;
+      --yellow: #d4a34b;
+      --blue: #3a86ff;
+      --mauve: #a855f7;
+      --teal: #2ec4b6;
+      --mono: "JetBrainsMono Nerd Font", monospace;
+      --hanzi: "Source Han Serif SC", "Noto Serif CJK SC", "Noto Sans CJK SC", serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--base);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.55;
+      min-height: 100vh;
+    }
+
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: var(--mantle);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand h1 {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+    }
+    .brand .zh {
+      font-family: var(--hanzi);
+      color: var(--accent-hover);
+      font-size: 19px;
+      margin-right: 6px;
+    }
+
+    .nav-group, .status-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    button, .btn {
+      background: var(--surface0);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    button:hover, .btn:hover { background: var(--surface1); border-color: var(--surface2); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    button.primary:hover { background: var(--accent-hover); }
+    button.success { background: rgba(59, 179, 106, 0.16); border-color: var(--green); color: var(--green); }
+    button.active { background: var(--surface1); border-color: var(--accent); color: #fff; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      border: 1px solid var(--border);
+      background: var(--surface0);
+      color: var(--subtext0);
+    }
+    .pill.ok { border-color: rgba(59, 179, 106, 0.45); color: var(--green); }
+    .pill.warn { border-color: rgba(212, 163, 75, 0.5); color: var(--yellow); }
+    .pill.err { border-color: rgba(224, 85, 85, 0.5); color: var(--red); }
+
+    main {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 20px;
+      display: grid;
+      grid-template-columns: 1.55fr 1fr;
+      gap: 18px;
+    }
+    @media (max-width: 900px) {
+      main { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--mantle);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .card-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--subtext0);
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+    }
+
+    .stack { display: flex; flex-direction: column; gap: 18px; }
+
+    .controls-row {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    .story-title {
+      font-family: var(--hanzi);
+      font-size: 26px;
+      font-weight: 600;
+      margin-bottom: 2px;
+    }
+    .story-subtitle { color: var(--overlay1); font-size: 12px; margin-bottom: 16px; }
+
+    .sentence-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      margin-bottom: 8px;
+      background: var(--surface0);
+      border: 1px solid transparent;
+      transition: border-color 0.15s;
+    }
+    .sentence-row.playing {
+      border-color: var(--accent);
+      background: rgba(76, 80, 188, 0.12);
+    }
+    .speaker-tag {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--accent-hover);
+      background: var(--base);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px 7px;
+      margin-top: 6px;
+      flex-shrink: 0;
+    }
+    .sentence-body { flex: 1; }
+    .sentence-hanzi {
+      font-family: var(--hanzi);
+      font-size: 25px;
+      line-height: 1.7;
+      letter-spacing: 0.5px;
+    }
+    .sentence-en {
+      color: var(--subtext0);
+      font-size: 12px;
+      margin-top: 4px;
+    }
+
+    .tok {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      cursor: pointer;
+      border-radius: 5px;
+      padding: 0 2px;
+      transition: background 0.1s;
+      vertical-align: bottom;
+    }
+    .tok:hover { background: var(--surface1); }
+    .tok.leech {
+      background: rgba(212, 163, 75, 0.18);
+      border-bottom: 2px solid var(--yellow);
+    }
+    .tok .py {
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.1;
+      height: 14px;
+      opacity: 0;
+      transition: opacity 0.1s;
+    }
+    .pinyin-always .tok .py { opacity: 1; }
+    .pinyin-hover .tok:hover .py { opacity: 1; }
+    .pinyin-off .tok .py { display: none; }
+
+    .t1 { color: var(--red); }
+    .t2 { color: var(--green); }
+    .t3 { color: var(--blue); }
+    .t4 { color: var(--mauve); }
+    .t5 { color: var(--overlay1); }
+
+    .play-btn {
+      padding: 4px 8px;
+      font-size: 12px;
+      margin-top: 4px;
+      flex-shrink: 0;
+    }
+
+    .vocab-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 10px;
+    }
+    .vocab-item {
+      background: var(--surface0);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      cursor: pointer;
+      transition: border-color 0.12s;
+    }
+    .vocab-item:hover { border-color: var(--accent); }
+    .vocab-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+    .vocab-hz { font-family: var(--hanzi); font-size: 24px; font-weight: 600; }
+    .vocab-py { font-size: 12px; }
+    .vocab-en { color: var(--green); font-size: 12px; margin-top: 2px; }
+    .vocab-hint { color: var(--overlay1); font-size: 11px; margin-top: 4px; }
+    .vocab-ex { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); font-size: 12px; color: var(--subtext0); }
+    .vocab-ex-zh { font-family: var(--hanzi); font-size: 15px; color: var(--text); }
+
+    .leech-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    .chip {
+      background: rgba(212, 163, 75, 0.14);
+      border: 1px solid rgba(212, 163, 75, 0.45);
+      color: var(--yellow);
+      border-radius: 8px;
+      padding: 4px 9px;
+      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+    .chip .hz { font-family: var(--hanzi); font-size: 16px; color: var(--text); }
+
+    textarea, input[type="text"], input[type="number"], select {
+      width: 100%;
+      background: var(--base);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 13px;
+    }
+    textarea:focus, input:focus, select:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    .tooltip {
+      position: fixed;
+      z-index: 50;
+      background: var(--crust);
+      border: 1px solid var(--accent);
+      border-radius: 10px;
+      padding: 10px 14px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.6);
+      pointer-events: none;
+      display: none;
+      max-width: 280px;
+    }
+    .tooltip .thz { font-family: var(--hanzi); font-size: 28px; }
+    .tooltip .tpy { font-size: 13px; margin-bottom: 2px; }
+    .tooltip .ten { color: var(--text); font-size: 12px; }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(9, 10, 13, 0.8);
+      z-index: 40;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--mantle);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      width: 100%;
+      max-width: 780px;
+      max-height: 86vh;
+      overflow-y: auto;
+      padding: 20px;
+    }
+
+    .grid-365 {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(34px, 1fr));
+      gap: 4px;
+      margin-top: 12px;
+    }
+    .day-cell {
+      height: 30px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface0);
+      color: var(--overlay1);
+      font-size: 11px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .day-cell.generated { border-color: var(--accent); color: var(--text); }
+    .day-cell.completed { background: rgba(59, 179, 106, 0.25); border-color: var(--green); color: #fff; font-weight: 700; }
+    .day-cell.current { box-shadow: 0 0 0 2px var(--accent-hover); }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      z-index: 60;
+      background: var(--surface0);
+      border: 1px solid var(--accent);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 12px;
+      display: none;
+      max-width: 420px;
+    }
+    .muted { color: var(--overlay1); font-size: 12px; }
+    .mt-2 { margin-top: 10px; }
+    .mt-3 { margin-top: 14px; }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  </style>
+</head>
+<body class="pinyin-hover">
+  <header>
+    <div class="brand">
+      <h1><span class="zh">中文</span>Chinese 365</h1>
+      <div class="nav-group">
+        <button id="prevDayBtn">◀</button>
+        <button id="openGridBtn">Day <span id="dayNumLabel">1</span> / 365</button>
+        <button id="nextDayBtn">▶</button>
+      </div>
+    </div>
+
+    <div class="status-group">
+      <span id="streakPill" class="pill">0 / 365 done</span>
+      <span id="geminiPill" class="pill">Gemini: …</span>
+      <span id="ankiPill" class="pill">Anki: …</span>
+      <button id="openBlueprintBtn">Blueprint & Batch</button>
+      <button id="openSettingsBtn">Settings</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="stack">
+      <section class="card" id="readerCard">
+        <div class="card-header">
+          <div>
+            <div class="card-title" id="phaseLabel">Month 1 — Loading…</div>
+          </div>
+          <div class="controls-row">
+            <button id="pyModeBtn">Pinyin: Hover</button>
+            <button id="enToggleBtn">EN: Off</button>
+            <button id="speedBtn">1.0×</button>
+            <button id="playAllBtn" class="primary">▶ Play Story</button>
+            <button id="regenDayBtn" title="Generate or regenerate this day via Gemini API">↻ Generate Day</button>
+          </div>
+        </div>
+        <div id="readerBody"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div class="card-title">Today's 8 Words</div>
+          <div class="controls-row">
+            <button id="syncAnkiBtn" class="primary">Unlock Day in Anki</button>
+            <button id="completeDayBtn" class="success">✓ Mark Day Done</button>
+          </div>
+        </div>
+        <div id="vocabBody" class="vocab-grid"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div class="card-title">2-Minute Output (Type in Chinese — Ctrl+Space for Pinyin)</div>
+        </div>
+        <div id="outputPromptBox" class="muted"></div>
+        <textarea id="outputInput" rows="3" class="mt-2" placeholder="用中文写 2-3 句话…"></textarea>
+        <div class="row mt-2">
+          <button id="checkOutputBtn" class="primary">Check with Gemini</button>
+          <span id="outputStatus" class="muted"></span>
+        </div>
+        <div id="outputFeedback" class="mt-2"></div>
+      </section>
+    </div>
+
+    <div class="stack">
+      <section class="card">
+        <div class="card-header">
+          <div class="card-title">Anki Leech Recovery (Gemini API)</div>
+          <button id="refreshLeechesBtn">↻ Pull Anki</button>
+        </div>
+        <div id="ankiHint" class="muted"></div>
+        <div id="leechChips" class="leech-chips mt-2"></div>
+        <input id="manualLeeches" type="text" placeholder="Optional custom words (comma-separated, e.g. 因为, 所以, 觉得)" />
+        <div class="row mt-2">
+          <button id="genLeechBtn" class="primary">Generate 100-Char Leech Dialogue</button>
+          <button id="playLeechBtn" style="display:none;">▶ Play Dialogue</button>
+        </div>
+        <div id="leechStoryBox" class="mt-3"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div class="card-title">Micro-Grammar</div>
+        </div>
+        <div id="grammarBody" class="muted">Generate a day to load its grammar focus.</div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div class="card-title">Immersion Video & 10-Min Fallback</div>
+        </div>
+        <div id="mediaBody" class="muted"></div>
+        <div id="toneDrillBody" class="mt-3"></div>
+      </section>
+    </div>
+  </main>
+
+  <div id="tooltip" class="tooltip">
+    <div class="thz" id="ttHz"></div>
+    <div class="tpy" id="ttPy"></div>
+    <div class="ten" id="ttEn"></div>
+  </div>
+
+  <div id="gridModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="card-header">
+        <div class="card-title">365-Day Curriculum Progress</div>
+        <div class="row">
+          <a class="btn" href="/api/export/anki">⬇ Export Anki Deck</a>
+          <button onclick="closeModals()">Close</button>
+        </div>
+      </div>
+      <div class="muted">Green = Completed • Indigo border = Generated • Click any day to open.</div>
+      <div id="grid365" class="grid-365"></div>
+    </div>
+  </div>
+
+  <div id="blueprintModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="card-header">
+        <div class="card-title">Gemini Deep Research Blueprint & Batch Compiler</div>
+        <button onclick="closeModals()">Close</button>
+      </div>
+      <p class="muted">Paste your Gemini Deep Research Markdown or JSON blueprint below. Future generated days will follow its grammar schedule, themes, and verified media links.</p>
+      <textarea id="blueprintInput" rows="8" class="mt-2" placeholder="Paste Gemini Deep Research Markdown or JSON here…"></textarea>
+      <div class="row mt-2">
+        <button id="saveBlueprintBtn" class="primary">Save Blueprint</button>
+        <span id="blueprintStatus" class="muted"></span>
+      </div>
+
+      <hr style="border:0;border-top:1px solid var(--border);margin:18px 0;" />
+      <div class="card-title">Batch Pre-Generate Days (Gemini API)</div>
+      <div class="row mt-2">
+        <label style="width:90px;">Start Day<input id="batchStart" type="number" min="1" max="365" value="1" /></label>
+        <label style="width:90px;">End Day<input id="batchEnd" type="number" min="1" max="365" value="14" /></label>
+        <button id="startBatchBtn" class="primary" style="margin-top:16px;">Start Batch</button>
+        <button id="cancelBatchBtn" style="margin-top:16px;">Stop</button>
+      </div>
+      <div id="batchStatus" class="muted mt-2"></div>
+    </div>
+  </div>
+
+  <div id="settingsModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="card-header">
+        <div class="card-title">Settings</div>
+        <button onclick="closeModals()">Close</button>
+      </div>
+      <div class="stack" style="gap:12px;">
+        <label>AnkiConnect URL (set webBindPort to 8766 in AnkiConnect so it avoids Employment Tracker on 8765)<input id="setAnkiUrl" type="text" /></label>
+        <label>Anki Deck Name<input id="setAnkiDeck" type="text" /></label>
+        <label>Anki Leech Search Query (default: rated:3:1 = hit "Again" in last 3 days)<input id="setLeechQuery" type="text" /></label>
+        <label>Anti-Burnout Due Guard Limit (pauses new unlocks if due cards exceed this)<input id="setDueLimit" type="number" /></label>
+        <label>Gemini Model Override (leave blank for auto fallback: gemini-4-hydrogen -> 3.8-flash -> 3.5-flash-lite)<input id="setGeminiModel" type="text" /></label>
+        <label>Learner Starting Level<input id="setLevel" type="text" /></label>
+        <div class="row">
+          <button id="saveSettingsBtn" class="primary">Save Settings</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const state = {
+      status: null,
+      day: 1,
+      lesson: null,
+      leeches: [],
+      leechStory: null,
+      pinyinMode: "hover", // hover | always | off
+      showEn: false,
+      speed: 1.0,
+      audio: new Audio(),
+      playingQueue: false,
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function toast(msg, isErr = false) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.style.borderColor = isErr ? "var(--red)" : "var(--accent)";
+      el.style.display = "block";
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = "none"; }, 3800);
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    function toneClass(py) {
+      if (!py) return "t5";
+      if (/[āēīōūǖ]/.test(py)) return "t1";
+      if (/[áéíóúǘ]/.test(py)) return "t2";
+      if (/[ǎěǐǒǔǚ]/.test(py)) return "t3";
+      if (/[àèìòùǜ]/.test(py)) return "t4";
+      return "t5";
+    }
+
+    function colorPinyin(py) {
+      return String(py || "").split(/(\s+)/).map((part) => {
+        if (!part.trim()) return part;
+        return `<span class="${toneClass(part)}">${esc(part)}</span>`;
+      }).join("");
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        headers: { "Content-Type": "application/json" },
+        ...opts,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function rateStr(speed) {
+      const pct = Math.round((speed - 1.0) * 100);
+      return `${pct >= 0 ? "+" : ""}${pct}%`;
+    }
+
+    async function speakText(text, speaker = "A") {
+      if (!text || !text.trim()) return;
+      const st = state.status?.state || {};
+      const voice = speaker === "B"
+        ? (st.voice_secondary || "zh-CN-YunxiNeural")
+        : (st.voice_primary || "zh-CN-XiaoxiaoNeural");
+      const url = `/api/tts?text=${encodeURIComponent(text)}&voice=${encodeURIComponent(voice)}&rate=${encodeURIComponent(rateStr(state.speed))}`;
+      return new Promise((resolve) => {
+        state.audio.pause();
+        state.audio.src = url;
+        state.audio.onended = () => resolve();
+        state.audio.onerror = () => {
+          if ("speechSynthesis" in window) {
+            const u = new SpeechSynthesisUtterance(text);
+            u.lang = "zh-CN";
+            u.rate = state.speed;
+            u.onend = () => resolve();
+            window.speechSynthesis.cancel();
+            window.speechSynthesis.speak(u);
+          } else {
+            resolve();
+          }
+        };
+        state.audio.play().catch(() => resolve());
+      });
+    }
+
+    async function playSentences(sentences, containerSelector) {
+      if (state.playingQueue) {
+        state.playingQueue = false;
+        state.audio.pause();
+        return;
+      }
+      state.playingQueue = true;
+      const rows = document.querySelectorAll(`${containerSelector} .sentence-row`);
+      for (let i = 0; i < sentences.length; i++) {
+        if (!state.playingQueue) break;
+        rows.forEach((r) => r.classList.remove("playing"));
+        if (rows[i]) rows[i].classList.add("playing");
+        await speakText(sentences[i].hanzi, sentences[i].speaker || "A");
+      }
+      rows.forEach((r) => r.classList.remove("playing"));
+      state.playingQueue = false;
+    }
+
+    function renderSentencesHtml(sentences, prefix) {
+      return (sentences || []).map((s, idx) => {
+        const tokens = (s.tokens && s.tokens.length)
+          ? s.tokens
+          : Array.from(s.hanzi || "").map((ch) => ({ hanzi: ch, pinyin: "", en: "" }));
+        const toksHtml = tokens.map((t) => {
+          const isPunct = !t.pinyin && !t.en;
+          if (isPunct) return `<span>${esc(t.hanzi)}</span>`;
+          const leechCls = t.is_leech ? " leech" : "";
+          return `<span class="tok${leechCls}" data-hz="${esc(t.hanzi)}" data-py="${esc(t.pinyin)}" data-en="${esc(t.en)}">` +
+            `<span class="py ${toneClass(t.pinyin)}">${esc(t.pinyin)}</span>` +
+            `<span>${esc(t.hanzi)}</span></span>`;
+        }).join("");
+        const sp = s.speaker ? `<span class="speaker-tag">${esc(s.speaker)}</span>` : "";
+        const enHtml = state.showEn ? `<div class="sentence-en">${esc(s.en || "")}</div>` : "";
+        return `<div class="sentence-row" data-idx="${idx}">${sp}` +
+          `<div class="sentence-body"><div class="sentence-hanzi">${toksHtml}</div>${enHtml}</div>` +
+          `<button class="play-btn" data-play-prefix="${prefix}" data-play-idx="${idx}">🔊</button></div>`;
+      }).join("");
+    }
+
+    function bindTokenHandlers(root) {
+      const tt = $("tooltip");
+      root.querySelectorAll(".tok").forEach((el) => {
+        el.addEventListener("mouseenter", (e) => {
+          $("ttHz").textContent = el.dataset.hz;
+          $("ttPy").innerHTML = colorPinyin(el.dataset.py);
+          $("ttEn").textContent = el.dataset.en;
+          tt.style.display = "block";
+          const rect = el.getBoundingClientRect();
+          tt.style.left = `${Math.min(window.innerWidth - 290, Math.max(12, rect.left))}px`;
+          tt.style.top = `${Math.max(12, rect.top - 96)}px`;
+        });
+        el.addEventListener("mouseleave", () => { tt.style.display = "none"; });
+        el.addEventListener("click", () => speakText(el.dataset.hz));
+      });
+
+      root.querySelectorAll(".play-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.playIdx);
+          const list = btn.dataset.playPrefix === "leech"
+            ? (state.leechStory?.sentences || [])
+            : (state.lesson?.story?.sentences || []);
+          const item = list[idx];
+          if (item) speakText(item.hanzi, item.speaker || "A");
+        });
+      });
+    }
+
+    function renderLesson(payload) {
+      $("dayNumLabel").textContent = payload.day;
+      const phase = payload.phase || {};
+      $("phaseLabel").textContent = `Month ${phase.month || 1} — ${phase.theme || ""} (${phase.cefr || ""})`;
+
+      const lesson = payload.lesson;
+      state.lesson = lesson;
+      $("completeDayBtn").textContent = payload.completed ? "✓ Completed" : "✓ Mark Day Done";
+
+      if (!lesson) {
+        $("readerBody").innerHTML = `
+          <div style="padding:26px 0;text-align:center;">
+            <p class="muted">Day ${payload.day} hasn't been compiled yet.</p>
+            <button class="primary mt-2" onclick="generateCurrentDay()">Generate Day ${payload.day} with Gemini API</button>
+          </div>`;
+        $("vocabBody").innerHTML = `<div class="muted">No words yet.</div>`;
+        $("grammarBody").innerHTML = `<div class="muted">Generate Day ${payload.day} to see its grammar pattern.</div>`;
+        $("mediaBody").innerHTML = phase.url
+          ? `<a class="btn" target="_blank" href="${esc(phase.url)}">▶ ${esc(phase.channel || "Open Immersion Channel")}</a>`
+          : "";
+        $("toneDrillBody").innerHTML = "";
+        $("outputPromptBox").textContent = "";
+        return;
+      }
+
+      const story = lesson.story || {};
+      const covPct = lesson.coverage != null ? ` • i+1 coverage ${Math.round(lesson.coverage * 100)}%` : "";
+      $("readerBody").innerHTML = `
+        <div class="story-title">${esc(story.title_zh || lesson.title || "")}</div>
+        <div class="story-subtitle">${esc(story.title_en || "")} ${covPct} • ${esc(lesson.model || "")}</div>
+        <div id="storySentences">${renderSentencesHtml(story.sentences || [], "main")}</div>`;
+      bindTokenHandlers($("readerBody"));
+
+      $("vocabBody").innerHTML = (lesson.vocab || []).map((w) => `
+        <div class="vocab-item" data-speak="${esc(w.hanzi)}">
+          <div class="vocab-top">
+            <span class="vocab-hz">${esc(w.hanzi)}</span>
+            <span class="vocab-py">${colorPinyin(w.pinyin)}</span>
+          </div>
+          <div class="vocab-en">${esc(w.meaning)}</div>
+          ${w.component_hint ? `<div class="vocab-hint">${esc(w.component_hint)}</div>` : ""}
+          ${w.example_zh ? `<div class="vocab-ex" data-speak="${esc(w.example_zh)}"><div class="vocab-ex-zh">${esc(w.example_zh)}</div><div>${esc(w.example_en || "")}</div></div>` : ""}
+        </div>`).join("");
+
+      $("vocabBody").querySelectorAll("[data-speak]").forEach((el) => {
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
+          speakText(el.dataset.speak);
+        });
+      });
+
+      const g = lesson.grammar || {};
+      $("grammarBody").innerHTML = `
+        <div style="font-weight:700;color:var(--text);margin-bottom:6px;">${esc(g.pattern || "")}</div>
+        <div class="muted" style="color:var(--subtext0);">${esc(g.intuition || "")}</div>
+        <div class="mt-2">${(g.examples || []).map((ex) => `
+          <div style="padding:8px;background:var(--surface0);border-radius:8px;margin-top:6px;cursor:pointer;" onclick="speakText(${JSON.stringify(ex.hanzi || '')})">
+            <div style="font-family:var(--hanzi);font-size:18px;">${esc(ex.hanzi)}</div>
+            <div class="muted">${colorPinyin(ex.pinyin)} — ${esc(ex.en)}</div>
+          </div>`).join("")}</div>`;
+
+      const m = lesson.media || {};
+      $("mediaBody").innerHTML = `
+        <div style="font-weight:600;color:var(--text);">${esc(m.title || phase.channel || "")}</div>
+        <div class="muted mt-2">${esc(m.note || "")}</div>
+        ${m.url ? `<div class="mt-2"><a class="btn" target="_blank" href="${esc(m.url)}">↗ Open Immersion Video</a></div>` : ""}
+        <div class="mt-3" style="padding:10px;background:var(--surface0);border-radius:8px;border-left:3px solid var(--teal);">
+          <div style="font-size:11px;color:var(--teal);font-weight:700;">10-MIN EMERGENCY FALLBACK</div>
+          <div class="muted" style="color:var(--subtext0);margin-top:3px;">${esc(lesson.emergency_fallback || "Review due Anki cards + listen to today's story once.")}</div>
+        </div>`;
+
+      const drills = lesson.tone_drill || [];
+      $("toneDrillBody").innerHTML = drills.length ? `
+        <div class="card-title" style="margin-bottom:8px;">Tone-Pair Drill (Click to Hear)</div>
+        <div class="row">${drills.map((d) => `
+          <button onclick="speakText(${JSON.stringify(d.hanzi || '')})">
+            <span style="font-family:var(--hanzi);font-size:17px;">${esc(d.hanzi)}</span>
+            <span class="muted">${esc(d.pair)} • ${esc(d.pinyin)}</span>
+          </button>`).join("")}</div>` : "";
+
+      const op = lesson.output_prompt || {};
+      $("outputPromptBox").innerHTML = `
+        <div style="font-family:var(--hanzi);font-size:19px;color:var(--text);cursor:pointer;" onclick="speakText(${JSON.stringify(op.prompt_zh || '')})">${esc(op.prompt_zh || "")}</div>
+        <div class="muted">${colorPinyin(op.prompt_pinyin || "")} — ${esc(op.prompt_en || "")}</div>`;
+    }
+
+    function renderLeechStory(story) {
+      state.leechStory = story;
+      if (!story) {
+        $("leechStoryBox").innerHTML = `<div class="muted">No leech dialogue generated yet. Click above to weave your recent Anki misses into a 100-char dialogue.</div>`;
+        $("playLeechBtn").style.display = "none";
+        return;
+      }
+      $("playLeechBtn").style.display = "inline-flex";
+      $("leechStoryBox").innerHTML = `
+        <div style="font-family:var(--hanzi);font-size:20px;font-weight:600;">${esc(story.title_zh || "")}</div>
+        <div class="muted" style="margin-bottom:8px;">${esc(story.title_en || "")} • ${esc(story.model || "")}</div>
+        ${story.memory_tip ? `<div class="muted" style="color:var(--yellow);margin-bottom:10px;">Tip: ${esc(story.memory_tip)}</div>` : ""}
+        <div id="leechSentences">${renderSentencesHtml(story.sentences || [], "leech")}</div>`;
+      bindTokenHandlers($("leechStoryBox"));
+    }
+
+    async function loadStatus() {
+      const data = await api("/api/status");
+      state.status = data;
+      $("streakPill").textContent = `${data.completed_days.length} / 365 done`;
+      $("streakPill").className = "pill " + (data.completed_days.length > 0 ? "ok" : "");
+
+      $("geminiPill").textContent = data.gemini_key_count > 0
+        ? `Gemini: ${data.gemini_key_count} SOPS key${data.gemini_key_count > 1 ? "s" : ""}`
+        : "Gemini: No SOPS key";
+      $("geminiPill").className = "pill " + (data.gemini_key_count > 0 ? "ok" : "err");
+
+      const a = data.anki || {};
+      if (a.connected) {
+        $("ankiPill").textContent = `Anki: ${a.deck_due} due • ${a.leech_count} Again(3d)`;
+        $("ankiPill").className = "pill " + (a.deck_due > data.state.due_guard_limit ? "warn" : "ok");
+      } else {
+        $("ankiPill").textContent = "Anki: Offline";
+        $("ankiPill").className = "pill warn";
+      }
+
+      if (data.batch_job?.running) {
+        $("batchStatus").textContent = `Running: Day ${data.batch_job.current_day} (${data.batch_job.completed}/${data.batch_job.total})`;
+      } else if (data.batch_job?.error) {
+        $("batchStatus").textContent = `Stopped with error: ${data.batch_job.error}`;
+      } else if (data.batch_job?.total > 0) {
+        $("batchStatus").textContent = `Finished ${data.batch_job.completed}/${data.batch_job.total} day(s).`;
+      }
+      return data;
+    }
+
+    async function loadDay(day) {
+      state.day = Math.max(1, Math.min(365, day));
+      const payload = await api(`/api/days/${state.day}`);
+      renderLesson(payload);
+    }
+
+    async function loadLeeches() {
+      const data = await api("/api/anki/leeches");
+      state.leeches = data.leeches || [];
+      if (!data.anki?.connected) {
+        $("ankiHint").textContent = data.anki?.hint || "AnkiConnect offline.";
+      } else if (state.leeches.length === 0) {
+        $("ankiHint").textContent = `Anki connected (${data.anki.url}). No cards rated 'Again' in the last 3 days — nice work!`;
+      } else {
+        $("ankiHint").textContent = `Pulled ${state.leeches.length} recent missed word(s) from Anki:`;
+      }
+      $("leechChips").innerHTML = state.leeches.map((l) => `
+        <span class="chip" onclick="speakText(${JSON.stringify(l.hanzi)})" title="${esc(l.meaning || l.deck)}">
+          <span class="hz">${esc(l.hanzi)}</span>
+          <span>${esc(l.meaning ? l.meaning.slice(0, 18) : `×${l.lapses}`)}</span>
+        </span>`).join("");
+      if (data.latest_story) renderLeechStory(data.latest_story);
+    }
+
+    async function generateCurrentDay() {
+      const btn = $("regenDayBtn");
+      btn.disabled = true;
+      btn.textContent = "Generating…";
+      try {
+        toast(`Compiling Day ${state.day} via Gemini API…`);
+        await api(`/api/days/${state.day}/generate`, { method: "POST" });
+        await loadDay(state.day);
+        await loadStatus();
+        toast(`Day ${state.day} ready!`);
+      } catch (e) {
+        toast(e.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "↻ Generate Day";
+      }
+    }
+
+    function openGridModal() {
+      const gen = new Set(state.status?.generated_days || []);
+      const done = new Set(state.status?.completed_days || []);
+      $("grid365").innerHTML = Array.from({ length: 365 }, (_, i) => {
+        const d = i + 1;
+        const cls = [
+          "day-cell",
+          gen.has(d) ? "generated" : "",
+          done.has(d) ? "completed" : "",
+          d === state.day ? "current" : "",
+        ].join(" ");
+        return `<div class="${cls}" onclick="selectDayFromGrid(${d})">${d}</div>`;
+      }).join("");
+      $("gridModal").classList.add("open");
+    }
+
+    function selectDayFromGrid(d) {
+      closeModals();
+      loadDay(d);
+    }
+
+    function closeModals() {
+      document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.remove("open"));
+    }
+
+    $("prevDayBtn").onclick = () => loadDay(state.day - 1);
+    $("nextDayBtn").onclick = () => loadDay(state.day + 1);
+    $("openGridBtn").onclick = openGridModal;
+    $("regenDayBtn").onclick = generateCurrentDay;
+
+    $("pyModeBtn").onclick = () => {
+      const modes = ["hover", "always", "off"];
+      state.pinyinMode = modes[(modes.indexOf(state.pinyinMode) + 1) % modes.length];
+      document.body.className = `pinyin-${state.pinyinMode}`;
+      $("pyModeBtn").textContent = `Pinyin: ${state.pinyinMode[0].toUpperCase() + state.pinyinMode.slice(1)}`;
+    };
+
+    $("enToggleBtn").onclick = () => {
+      state.showEn = !state.showEn;
+      $("enToggleBtn").textContent = `EN: ${state.showEn ? "On" : "Off"}`;
+      $("enToggleBtn").classList.toggle("active", state.showEn);
+      if (state.lesson) renderLesson({ day: state.day, exists: true, completed: (state.status?.completed_days || []).includes(state.day), phase: { month: state.lesson.month, theme: state.lesson.theme }, lesson: state.lesson });
+      if (state.leechStory) renderLeechStory(state.leechStory);
+    };
+
+    $("speedBtn").onclick = () => {
+      const speeds = [1.0, 0.85, 0.72];
+      state.speed = speeds[(speeds.indexOf(state.speed) + 1) % speeds.length];
+      $("speedBtn").textContent = `${state.speed}×`;
+    };
+
+    $("playAllBtn").onclick = () => {
+      if (state.lesson?.story?.sentences) playSentences(state.lesson.story.sentences, "#storySentences");
+    };
+
+    $("playLeechBtn").onclick = () => {
+      if (state.leechStory?.sentences) playSentences(state.leechStory.sentences, "#leechSentences");
+    };
+
+    $("refreshLeechesBtn").onclick = async () => {
+      await loadStatus();
+      await loadLeeches();
+      toast("Refreshed Anki status & recent misses.");
+    };
+
+    $("genLeechBtn").onclick = async () => {
+      const btn = $("genLeechBtn");
+      btn.disabled = true;
+      btn.textContent = "Calling Gemini…";
+      try {
+        const manual = $("manualLeeches").value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+        const res = await api("/api/leech-story", {
+          method: "POST",
+          body: JSON.stringify({ words: manual.length ? manual : null, day: state.day }),
+        });
+        renderLeechStory(res.story);
+        toast("Generated fresh Leech Recovery micro-dialogue!");
+      } catch (e) {
+        toast(e.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Generate 100-Char Leech Dialogue";
+      }
+    };
+
+    $("syncAnkiBtn").onclick = async () => {
+      const btn = $("syncAnkiBtn");
+      btn.disabled = true;
+      try {
+        let res = await api(`/api/anki/sync-day/${state.day}`, { method: "POST", body: JSON.stringify({ force: false }) });
+        if (res.blocked_by_guard) {
+          if (confirm(`${res.message}\n\nUnlock Day ${state.day} cards anyway?`)) {
+            res = await api(`/api/anki/sync-day/${state.day}`, { method: "POST", body: JSON.stringify({ force: true }) });
+          } else {
+            return;
+          }
+        }
+        toast(`Anki synced: +${res.added} added, ${res.unsuspended} unsuspended in '${res.deck}'.`);
+        await loadStatus();
+      } catch (e) {
+        toast(e.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    $("completeDayBtn").onclick = async () => {
+      try {
+        await api(`/api/days/${state.day}/complete`, { method: "POST" });
+        await loadStatus();
+        toast(`Day ${state.day} marked complete!`);
+        $("completeDayBtn").textContent = "✓ Completed";
+      } catch (e) {
+        toast(e.message, true);
+      }
+    };
+
+    $("checkOutputBtn").onclick = async () => {
+      const text = $("outputInput").value.trim();
+      if (!text) return toast("Type 1-3 sentences in Chinese first.", true);
+      $("checkOutputBtn").disabled = true;
+      $("outputStatus").textContent = "Checking with Gemini…";
+      try {
+        const res = await api("/api/check-output", {
+          method: "POST",
+          body: JSON.stringify({ day: state.day, response: text }),
+        });
+        const fb = res.feedback || {};
+        $("outputFeedback").innerHTML = `
+          <div style="padding:12px;background:var(--surface0);border-radius:10px;border:1px solid var(--border);">
+            <div style="font-weight:700;color:var(--green);margin-bottom:6px;">${esc(fb.score || "Feedback")}</div>
+            <div style="font-family:var(--hanzi);font-size:20px;cursor:pointer;" onclick="speakText(${JSON.stringify(fb.corrected_zh || '')})">${esc(fb.corrected_zh || "")} 🔊</div>
+            <div class="muted">${colorPinyin(fb.corrected_pinyin || "")}</div>
+            <ul style="margin:8px 0 8px 18px;color:var(--subtext0);">${(fb.notes || []).map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
+            ${fb.native_upgrade ? `<div class="muted" style="color:var(--teal);">Native casual: <span style="font-family:var(--hanzi);font-size:16px;color:var(--text);">${esc(fb.native_upgrade)}</span></div>` : ""}
+          </div>`;
+        $("outputStatus").textContent = `Checked via ${res.model}`;
+      } catch (e) {
+        toast(e.message, true);
+        $("outputStatus").textContent = "";
+      } finally {
+        $("checkOutputBtn").disabled = false;
+      }
+    };
+
+    $("openBlueprintBtn").onclick = () => $("blueprintModal").classList.add("open");
+    $("saveBlueprintBtn").onclick = async () => {
+      try {
+        const res = await api("/api/blueprint", { method: "POST", body: JSON.stringify({ raw: $("blueprintInput").value }) });
+        $("blueprintStatus").textContent = `Saved! Parsed keys: ${res.parsed_keys.join(", ")}`;
+        toast("Blueprint saved to ~/Notes/chinese/blueprint.json");
+      } catch (e) {
+        toast(e.message, true);
+      }
+    };
+
+    $("startBatchBtn").onclick = async () => {
+      try {
+        await api("/api/days/generate-batch", {
+          method: "POST",
+          body: JSON.stringify({
+            start_day: Number($("batchStart").value),
+            end_day: Number($("batchEnd").value),
+            overwrite: false,
+          }),
+        });
+        toast("Batch generation started in background.");
+        pollBatch();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    };
+
+    $("cancelBatchBtn").onclick = async () => {
+      await api("/api/days/generate-batch/cancel", { method: "POST" });
+      toast("Stopping batch after current day…");
+    };
+
+    function pollBatch() {
+      clearInterval(window._bpTimer);
+      window._bpTimer = setInterval(async () => {
+        const st = await loadStatus();
+        if (!st.batch_job?.running) {
+          clearInterval(window._bpTimer);
+          loadDay(state.day);
+        }
+      }, 2500);
+    }
+
+    $("openSettingsBtn").onclick = () => {
+      const s = state.status?.state || {};
+      $("setAnkiUrl").value = s.anki_url || "http://127.0.0.1:8766";
+      $("setAnkiDeck").value = s.anki_deck || "Chinese 365";
+      $("setLeechQuery").value = s.anki_leech_query || "rated:3:1";
+      $("setDueLimit").value = s.due_guard_limit ?? 60;
+      $("setGeminiModel").value = s.gemini_model || "";
+      $("setLevel").value = s.learner_level || "";
+      $("settingsModal").classList.add("open");
+    };
+
+    $("saveSettingsBtn").onclick = async () => {
+      try {
+        await api("/api/settings", {
+          method: "POST",
+          body: JSON.stringify({
+            anki_url: $("setAnkiUrl").value.trim(),
+            anki_deck: $("setAnkiDeck").value.trim(),
+            anki_leech_query: $("setLeechQuery").value.trim(),
+            due_guard_limit: Number($("setDueLimit").value),
+            gemini_model: $("setGeminiModel").value.trim(),
+            learner_level: $("setLevel").value.trim(),
+          }),
+        });
+        await loadStatus();
+        await loadLeeches();
+        closeModals();
+        toast("Settings saved.");
+      } catch (e) {
+        toast(e.message, true);
+      }
+    };
+
+    (async () => {
+      const st = await loadStatus();
+      await loadDay(st.state?.current_day || 1);
+      await loadLeeches();
+      if (st.batch_job?.running) pollBatch();
+    })();
+  </script>
+</body>
+</html>
