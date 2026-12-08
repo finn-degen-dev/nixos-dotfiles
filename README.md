@@ -70,7 +70,7 @@ All components—Hyprland, Waybar, ReGreet, Kitty, Alacritty, Neovim, LibreWolf 
 * **Network & SSH:** Stateful `nftables` firewall with refused packet logging; OpenSSH locked to `publickey` auth (`PermitRootLogin no`, AEAD/ETM ciphers, forwarding disabled).
 * **Kernel Hardening:** `rp_filter`, `tcp_syncookies`, `kptr_restrict=2`, `dmesg_restrict=1`, `yama.ptrace_scope=1`, `unprivileged_bpf_disabled=1`, `perf_event_paranoid=3`, `vm.mmap_rnd_bits=32`, protected links/FIFOs, and blacklisted legacy filesystems (`cramfs`, `ecryptfs`, `hfs*`, `udf`).
 * **Zero-Store-Leak Secrets:** `secrets/secrets.yaml` is encrypted with `age` (`sops-nix`) and rendered to `0600` runtime configs on activation (e.g., `gen-aerc-accounts.py` for Gmail).
-* **Signed Builds & Scoped `sudo`:** `require-sigs = true` enforced; `@wheel` requires passwords except three explicitly scoped commands (`smbios-battery-ctl`, `nix-env`, `nixos-rebuild-claude`).
+* **Signed Builds & Scoped `sudo`:** `require-sigs = true` enforced; `@wheel` requires passwords except one explicitly scoped command (`smbios-battery-ctl`).
 
 ### Hybrid Intel / NVIDIA & Power State Machine
 * **iGPU-First Desktop:** Hyprland binds strictly to `/dev/dri/intel-igpu` (`AQ_DRM_DEVICES`) so the NVIDIA dGPU sleeps in `D3cold` until explicitly offloaded via a custom `nvidia-offload` wrapper (Unity, Blender, Kdenlive, OBS, Onshape WebGL).

@@ -68,6 +68,21 @@
       };
     in
     {
+      templates = {
+        python = {
+          path = ./templates/python;
+          description = "Python development environment with uv and direnv";
+        };
+        csharp = {
+          path = ./templates/csharp;
+          description = "C# / .NET development environment with direnv";
+        };
+        node = {
+          path = ./templates/node;
+          description = "Node.js / TypeScript development environment with direnv";
+        };
+      };
+
       packages.${system} = {
         nchat-patched = ciPkgs.nchat-patched;
         concord-tui-fixed = ciPkgs.concord-tui-fixed;

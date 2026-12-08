@@ -85,6 +85,7 @@ in
     };
   };
 
+  # Started and stopped on-demand by the OBS wrapper in misc.nix
   systemd.user.services.vidpipe-obs-watch = {
     Unit = {
       Description = "OBS WebSocket & Hyprland Cursor Companion for vidpipe";
@@ -94,9 +95,6 @@ in
       ExecStart = "${vidpipe}/bin/vidpipe obs watch";
       Restart = "on-failure";
       RestartSec = 5;
-    };
-    Install = {
-      WantedBy = [ "default.target" ];
     };
   };
 }

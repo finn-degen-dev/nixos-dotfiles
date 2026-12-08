@@ -20,6 +20,9 @@
     ./modules/home/terminal/git.nix
     ./modules/home/terminal/bash.nix
     ./modules/home/terminal/fzf.nix
+    ./modules/home/terminal/direnv.nix
+    ./modules/home/terminal/starship.nix
+    ./modules/home/terminal/tools.nix
 
     ./modules/home/apps/alacritty.nix
     ./modules/home/apps/kitty.nix

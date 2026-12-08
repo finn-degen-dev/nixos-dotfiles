@@ -69,7 +69,7 @@ Alle Komponenten – Hyprland, Waybar, ReGreet, Kitty, Alacritty, Neovim (Catppu
 * **Netzwerk & SSH:** Zustandsbehaftete `nftables`-Firewall mit Paket-/Verbindungs-Logging; OpenSSH auf Public-Key-Auth beschränkt (`PermitRootLogin no`, AEAD/ETM-Chiffren, Forwarding deaktiviert).
 * **Kernel-Hardening:** Strikte `sysctl`-Defaults (`rp_filter`, `tcp_syncookies`, `kptr_restrict=2`, `dmesg_restrict=1`, `yama.ptrace_scope=1`, `unprivileged_bpf_disabled=1`, `perf_event_paranoid=3`, `vm.mmap_rnd_bits=32`, geschützte Links/FIFOs) sowie Blacklist für Legacy-Dateisysteme (`cramfs`, `ecryptfs`, `hfs*`, `udf`).
 * **Secrets ohne Store-Leak:** `secrets/secrets.yaml` ist mit `age` (`sops-nix`) verschlüsselt und wird bei Aktivierung sicher in Laufzeitdateien mit `0600`-Rechten gerendert (z. B. `gen-aerc-accounts.py` für Gmail).
-* **Signierte Builds & enges `sudo`:** `require-sigs = true` aktiv; `@wheel` verlangt Passwortabfrage bis auf drei explizit begrenzte Kommandos (`smbios-battery-ctl`, `nix-env`, `nixos-rebuild-claude`).
+* **Signierte Builds & enges `sudo`:** `require-sigs = true` aktiv; `@wheel` verlangt Passwortabfrage bis auf ein explizit begrenztes Kommando (`smbios-battery-ctl`).
 
 ### Hybride Intel/NVIDIA-GPU & Power-Management
 * **iGPU-First-Desktop:** Hyprland läuft strikt auf `/dev/dri/intel-igpu` (`AQ_DRM_DEVICES`), sodass die NVIDIA-dGPU im Leerlauf in `D3cold` schläft und nur über einen eigenen `nvidia-offload`-Wrapper aktiviert wird (Unity, Blender, Kdenlive, OBS, Onshape WebGL).

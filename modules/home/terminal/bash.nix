@@ -4,14 +4,14 @@
   programs.bash = {
     enable = true;
     shellAliases = {
-      nrs = "sudo nixos-rebuild switch --flake ~/nixos-dotfiles#${meta.hostname}";
+      nrs = "nh os switch";
       n = "nvim";
       python = "python3";
       unityhub = "nvidia-offload unityhub";
       sops-edit = "nix shell nixpkgs#sops -c sops ~/nixos-dotfiles/secrets/secrets.yaml";
 
       update = "bash ~/nixos-dotfiles/config/vicinae/scripts/system-update.sh";
-      update-local = "cd ~/nixos-dotfiles && nix flake update && sudo nixos-rebuild switch --flake ~/nixos-dotfiles#${meta.hostname} && sudo nix-collect-garbage --delete-older-than 7d && sudo nix-store --optimise";
+      update-local = "cd ~/nixos-dotfiles && nix flake update && nh os switch && nh clean all --keep-since 7d --keep 5 && sudo nix-store --optimise";
       clean = "storage-clean";
 
       pack = "cd ~/nixos-dotfiles && repomix";

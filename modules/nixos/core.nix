@@ -1,4 +1,4 @@
-{ pkgs, config, lib, ... }:
+{ pkgs, config, lib, meta, ... }:
 
 let
   cloudflareCaptiveDns = pkgs.writeShellScript "cloudflare-captive-dns" ''
@@ -131,6 +131,16 @@ in
   };
 
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
+  nix.optimise.automatic = true;
+
+  programs.nh = {
+    enable = true;
+    clean = {
+      enable = true;
+      extraArgs = "--keep-since 7d --keep 5";
+    };
+    flake = "/home/${meta.username}/nixos-dotfiles";
+  };
 
   sops.defaultSopsFile = ../../secrets/secrets.yaml;
   sops.age.keyFile = "/home/boredvoidater/.config/sops/age/keys.txt";
