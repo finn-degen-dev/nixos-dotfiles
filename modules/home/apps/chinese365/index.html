@@ -542,7 +542,7 @@
       lesson: null,
       leeches: [],
       leechStory: null,
-      pinyinMode: "hover", // hover | always | off
+      pinyinMode: "hover",
       showEn: false,
       speed: 1.0,
       audio: new Audio(),
@@ -604,7 +604,6 @@
       const url = `/api/tts?text=${encodeURIComponent(text)}&voice=${encodeURIComponent(voice)}&rate=${encodeURIComponent(rateStr(state.speed))}`;
       return new Promise((resolve) => {
         state.audio.pause();
-        state.audio.src = url;
         state.audio.onended = () => resolve();
         state.audio.onerror = () => {
           if ("speechSynthesis" in window) {
@@ -618,9 +617,17 @@
             resolve();
           }
         };
+        state.audio.src = url;
         state.audio.play().catch(() => resolve());
       });
     }
+
+    document.addEventListener("click", (e) => {
+      const speakEl = e.target.closest("[data-speak]");
+      if (speakEl && speakEl.dataset.speak) {
+        speakText(speakEl.dataset.speak);
+      }
+    });
 
     async function playSentences(sentences, containerSelector) {
       if (state.playingQueue) {
@@ -664,7 +671,7 @@
     function bindTokenHandlers(root) {
       const tt = $("tooltip");
       root.querySelectorAll(".tok").forEach((el) => {
-        el.addEventListener("mouseenter", (e) => {
+        el.addEventListener("mouseenter", () => {
           $("ttHz").textContent = el.dataset.hz;
           $("ttPy").innerHTML = colorPinyin(el.dataset.py);
           $("ttEn").textContent = el.dataset.en;
@@ -733,19 +740,12 @@
           ${w.example_zh ? `<div class="vocab-ex" data-speak="${esc(w.example_zh)}"><div class="vocab-ex-zh">${esc(w.example_zh)}</div><div>${esc(w.example_en || "")}</div></div>` : ""}
         </div>`).join("");
 
-      $("vocabBody").querySelectorAll("[data-speak]").forEach((el) => {
-        el.addEventListener("click", (e) => {
-          e.stopPropagation();
-          speakText(el.dataset.speak);
-        });
-      });
-
       const g = lesson.grammar || {};
       $("grammarBody").innerHTML = `
         <div style="font-weight:700;color:var(--text);margin-bottom:6px;">${esc(g.pattern || "")}</div>
         <div class="muted" style="color:var(--subtext0);">${esc(g.intuition || "")}</div>
         <div class="mt-2">${(g.examples || []).map((ex) => `
-          <div style="padding:8px;background:var(--surface0);border-radius:8px;margin-top:6px;cursor:pointer;" onclick="speakText(${JSON.stringify(ex.hanzi || '')})">
+          <div style="padding:8px;background:var(--surface0);border-radius:8px;margin-top:6px;cursor:pointer;" data-speak="${esc(ex.hanzi || '')}">
             <div style="font-family:var(--hanzi);font-size:18px;">${esc(ex.hanzi)}</div>
             <div class="muted">${colorPinyin(ex.pinyin)} — ${esc(ex.en)}</div>
           </div>`).join("")}</div>`;
@@ -764,14 +764,14 @@
       $("toneDrillBody").innerHTML = drills.length ? `
         <div class="card-title" style="margin-bottom:8px;">Tone-Pair Drill (Click to Hear)</div>
         <div class="row">${drills.map((d) => `
-          <button onclick="speakText(${JSON.stringify(d.hanzi || '')})">
+          <button data-speak="${esc(d.hanzi || '')}">
             <span style="font-family:var(--hanzi);font-size:17px;">${esc(d.hanzi)}</span>
             <span class="muted">${esc(d.pair)} • ${esc(d.pinyin)}</span>
           </button>`).join("")}</div>` : "";
 
       const op = lesson.output_prompt || {};
       $("outputPromptBox").innerHTML = `
-        <div style="font-family:var(--hanzi);font-size:19px;color:var(--text);cursor:pointer;" onclick="speakText(${JSON.stringify(op.prompt_zh || '')})">${esc(op.prompt_zh || "")}</div>
+        <div style="font-family:var(--hanzi);font-size:19px;color:var(--text);cursor:pointer;" data-speak="${esc(op.prompt_zh || '')}">${esc(op.prompt_zh || "")}</div>
         <div class="muted">${colorPinyin(op.prompt_pinyin || "")} — ${esc(op.prompt_en || "")}</div>`;
     }
 
@@ -838,7 +838,7 @@
         $("ankiHint").textContent = `Pulled ${state.leeches.length} recent missed word(s) from Anki:`;
       }
       $("leechChips").innerHTML = state.leeches.map((l) => `
-        <span class="chip" onclick="speakText(${JSON.stringify(l.hanzi)})" title="${esc(l.meaning || l.deck)}">
+        <span class="chip" data-speak="${esc(l.hanzi)}" title="${esc(l.meaning || l.deck)}">
           <span class="hz">${esc(l.hanzi)}</span>
           <span>${esc(l.meaning ? l.meaning.slice(0, 18) : `×${l.lapses}`)}</span>
         </span>`).join("");
@@ -994,7 +994,7 @@
         $("outputFeedback").innerHTML = `
           <div style="padding:12px;background:var(--surface0);border-radius:10px;border:1px solid var(--border);">
             <div style="font-weight:700;color:var(--green);margin-bottom:6px;">${esc(fb.score || "Feedback")}</div>
-            <div style="font-family:var(--hanzi);font-size:20px;cursor:pointer;" onclick="speakText(${JSON.stringify(fb.corrected_zh || '')})">${esc(fb.corrected_zh || "")} 🔊</div>
+            <div style="font-family:var(--hanzi);font-size:20px;cursor:pointer;" data-speak="${esc(fb.corrected_zh || '')}">${esc(fb.corrected_zh || "")} 🔊</div>
             <div class="muted">${colorPinyin(fb.corrected_pinyin || "")}</div>
             <ul style="margin:8px 0 8px 18px;color:var(--subtext0);">${(fb.notes || []).map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
             ${fb.native_upgrade ? `<div class="muted" style="color:var(--teal);">Native casual: <span style="font-family:var(--hanzi);font-size:16px;color:var(--text);">${esc(fb.native_upgrade)}</span></div>` : ""}

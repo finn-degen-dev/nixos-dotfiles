@@ -9,8 +9,6 @@ import html
 import json
 import os
 import re
-import subprocess
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -778,26 +776,36 @@ async def synthesize_tts_mp3(text: str, voice: str = "zh-CN-XiaoxiaoNeural", rat
         return out_mp3
 
     tmp_mp3 = out_mp3.with_suffix(".tmp.mp3")
+    last_err = ""
     if edge_tts is not None:
-        comm = edge_tts.Communicate(clean_text, voice=voice, rate=rate)
-        await comm.save(str(tmp_mp3))
-        if tmp_mp3.is_file() and tmp_mp3.stat().st_size > 256:
+        try:
+            comm = edge_tts.Communicate(clean_text, voice=voice, rate=rate)
+            await comm.save(str(tmp_mp3))
+            if tmp_mp3.is_file() and tmp_mp3.stat().st_size > 256:
+                os.replace(tmp_mp3, out_mp3)
+                return out_mp3
+        except Exception as exc:
+            last_err = str(exc)
+            tmp_mp3.unlink(missing_ok=True)
+
+    # Fallback via uvx if edge-tts wasn't in nixpkgs python packages or failed
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "uvx", "edge-tts", "--voice", voice, f"--rate={rate}", "--text", clean_text, "--write-media", str(tmp_mp3),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await proc.communicate()
+        if proc.returncode == 0 and tmp_mp3.is_file() and tmp_mp3.stat().st_size > 256:
             os.replace(tmp_mp3, out_mp3)
             return out_mp3
-
-    # Fallback via uvx if edge-tts wasn't in nixpkgs python packages
-    proc = await asyncio.create_subprocess_exec(
-        "uvx", "edge-tts", "--voice", voice, f"--rate={rate}", "--text", clean_text, "--write-media", str(tmp_mp3),
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    _, stderr = await proc.communicate()
-    if proc.returncode == 0 and tmp_mp3.is_file() and tmp_mp3.stat().st_size > 256:
-        os.replace(tmp_mp3, out_mp3)
-        return out_mp3
-    if tmp_mp3.exists():
+        last_err = stderr.decode("utf-8", "ignore")[:160] or last_err
+    except Exception as exc:
+        last_err = str(exc) or last_err
+    finally:
         tmp_mp3.unlink(missing_ok=True)
-    raise HTTPException(status_code=501, detail=f"TTS unavailable: {stderr.decode('utf-8', 'ignore')[:160]}")
+
+    raise HTTPException(status_code=502, detail=f"TTS unavailable: {last_err}")
 
 
 def ensure_anki_model(url: str) -> None:
@@ -823,8 +831,9 @@ def ensure_anki_model(url: str) -> None:
         "createModel",
         {
             "modelName": "Chinese365",
+            # Hanzi must be field #0 because Anki uses the first field as the uniqueness key
             "inOrderFields": [
-                "Day", "Hanzi", "Pinyin", "Meaning", "Component",
+                "Hanzi", "Day", "Pinyin", "Meaning", "Component",
                 "Example", "ExamplePinyin", "ExampleMeaning", "Audio", "ExampleAudio",
             ],
             "css": css,
@@ -1104,84 +1113,102 @@ async def api_anki_sync_day(day: int, payload: SyncDayPayload) -> dict[str, Any]
             "message": f"Anti-burnout guard: {status['deck_due']} due cards in '{deck}' (limit {due_limit}). Review first or force unlock.",
         }
 
-    anki_invoke("createDeck", {"deck": deck}, url=url)
-    ensure_anki_model(url)
+    try:
+        anki_invoke("createDeck", {"deck": deck}, url=url)
+        ensure_anki_model(url)
 
-    day_tag = f"chinese365::day{day:03d}"
-    month_tag = f"chinese365::month{int(lesson.get('month', 1)):02d}"
-    voice = state.get("voice_primary") or "zh-CN-XiaoxiaoNeural"
+        existing_by_hanzi: dict[str, int] = {}
+        deck_note_ids = anki_invoke("findNotes", {"query": f'deck:"{deck}"'}, url=url) or []
+        if deck_note_ids:
+            for ninfo in (anki_invoke("notesInfo", {"notes": deck_note_ids}, url=url, timeout=6.0) or []):
+                flds = ninfo.get("fields") or {}
+                hz_val = strip_anki_field((flds.get("Hanzi") or {}).get("value", ""))
+                if hz_val:
+                    existing_by_hanzi[hz_val] = int(ninfo["noteId"])
 
-    added = 0
-    unsuspended = 0
-    for w in lesson.get("vocab", []):
-        hz = str(w.get("hanzi") or "").strip()
-        if not hz:
-            continue
-        existing_notes = anki_invoke("findNotes", {"query": f'deck:"{deck}" "Hanzi:{hz}"'}, url=url) or []
-        if existing_notes:
-            cards = anki_invoke("findCards", {"query": f'deck:"{deck}" "Hanzi:{hz}"'}, url=url) or []
-            if cards:
-                anki_invoke("unsuspend", {"cards": cards}, url=url)
-                unsuspended += len(cards)
-            continue
+        day_tag = f"chinese365::day{day:03d}"
+        month_tag = f"chinese365::month{int(lesson.get('month', 1)):02d}"
+        voice = state.get("voice_primary") or "zh-CN-XiaoxiaoNeural"
 
-        audio_field = ""
-        ex_audio_field = ""
-        try:
-            mp3_w = await synthesize_tts_mp3(hz, voice=voice)
-            fname_w = f"c365_{mp3_w.name}"
-            anki_invoke(
-                "storeMediaFile",
-                {"filename": fname_w, "data": base64.b64encode(mp3_w.read_bytes()).decode("ascii")},
-                url=url,
-                timeout=8.0,
-            )
-            audio_field = f"[sound:{fname_w}]"
-        except Exception:
-            pass
+        added = 0
+        unsuspended = 0
+        for w in lesson.get("vocab", []):
+            hz = str(w.get("hanzi") or "").strip()
+            if not hz:
+                continue
 
-        ex_zh = str(w.get("example_zh") or "").strip()
-        if ex_zh:
+            if hz in existing_by_hanzi:
+                cards = anki_invoke("findCards", {"query": f"nid:{existing_by_hanzi[hz]}"}, url=url) or []
+                if cards:
+                    anki_invoke("unsuspend", {"cards": cards}, url=url)
+                    unsuspended += len(cards)
+                continue
+
+            audio_field = ""
+            ex_audio_field = ""
             try:
-                mp3_e = await synthesize_tts_mp3(ex_zh, voice=voice)
-                fname_e = f"c365_{mp3_e.name}"
+                mp3_w = await synthesize_tts_mp3(hz, voice=voice)
+                fname_w = f"c365_{mp3_w.name}"
                 anki_invoke(
                     "storeMediaFile",
-                    {"filename": fname_e, "data": base64.b64encode(mp3_e.read_bytes()).decode("ascii")},
+                    {"filename": fname_w, "data": base64.b64encode(mp3_w.read_bytes()).decode("ascii")},
                     url=url,
                     timeout=8.0,
                 )
-                ex_audio_field = f"[sound:{fname_e}]"
+                audio_field = f"[sound:{fname_w}]"
             except Exception:
                 pass
 
-        note = {
-            "deckName": deck,
-            "modelName": "Chinese365",
-            "fields": {
-                "Day": f"Day {day:03d}",
-                "Hanzi": hz,
-                "Pinyin": str(w.get("pinyin") or ""),
-                "Meaning": str(w.get("meaning") or ""),
-                "Component": str(w.get("component_hint") or ""),
-                "Example": ex_zh,
-                "ExamplePinyin": str(w.get("example_pinyin") or ""),
-                "ExampleMeaning": str(w.get("example_en") or ""),
-                "Audio": audio_field,
-                "ExampleAudio": ex_audio_field,
-            },
-            "tags": ["chinese365", day_tag, month_tag],
-        }
-        anki_invoke("addNote", {"note": note}, url=url)
-        added += 1
+            ex_zh = str(w.get("example_zh") or "").strip()
+            if ex_zh:
+                try:
+                    mp3_e = await synthesize_tts_mp3(ex_zh, voice=voice)
+                    fname_e = f"c365_{mp3_e.name}"
+                    anki_invoke(
+                        "storeMediaFile",
+                        {"filename": fname_e, "data": base64.b64encode(mp3_e.read_bytes()).decode("ascii")},
+                        url=url,
+                        timeout=8.0,
+                    )
+                    ex_audio_field = f"[sound:{fname_e}]"
+                except Exception:
+                    pass
 
-    return {
-        "ok": True,
-        "added": added,
-        "unsuspended": unsuspended,
-        "deck": deck,
-        "day": day,
-    }
+            note = {
+                "deckName": deck,
+                "modelName": "Chinese365",
+                "fields": {
+                    "Hanzi": hz,
+                    "Day": f"Day {day:03d}",
+                    "Pinyin": str(w.get("pinyin") or ""),
+                    "Meaning": str(w.get("meaning") or ""),
+                    "Component": str(w.get("component_hint") or ""),
+                    "Example": ex_zh,
+                    "ExamplePinyin": str(w.get("example_pinyin") or ""),
+                    "ExampleMeaning": str(w.get("example_en") or ""),
+                    "Audio": audio_field,
+                    "ExampleAudio": ex_audio_field,
+                },
+                # Deduped explicitly by exact Hanzi above; allowDuplicate prevents collisions if an older note type has Day as field #0
+                "options": {
+                    "allowDuplicate": True,
+                },
+                "tags": ["chinese365", day_tag, month_tag],
+            }
+            note_id = anki_invoke("addNote", {"note": note}, url=url)
+            if note_id:
+                existing_by_hanzi[hz] = int(note_id)
+            added += 1
+
+        return {
+            "ok": True,
+            "added": added,
+            "unsuspended": unsuspended,
+            "deck": deck,
+            "day": day,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Anki sync failed: {exc}")
 
 
 @app.post("/api/check-output")
@@ -1268,7 +1295,7 @@ def api_export_anki():
             1607392319,
             "Chinese365",
             fields=[
-                {"name": "Day"}, {"name": "Hanzi"}, {"name": "Pinyin"}, {"name": "Meaning"},
+                {"name": "Hanzi"}, {"name": "Day"}, {"name": "Pinyin"}, {"name": "Meaning"},
                 {"name": "Component"}, {"name": "Example"}, {"name": "ExamplePinyin"}, {"name": "ExampleMeaning"},
             ],
             templates=[
@@ -1292,8 +1319,8 @@ def api_export_anki():
                 note = genanki.Note(
                     model=model,
                     fields=[
-                        f"Day {day_num:03d}",
                         str(w.get("hanzi") or ""),
+                        f"Day {day_num:03d}",
                         str(w.get("pinyin") or ""),
                         str(w.get("meaning") or ""),
                         str(w.get("component_hint") or ""),
@@ -1314,8 +1341,8 @@ def api_export_anki():
         day_num = int(d["day"])
         for w in d.get("vocab", []):
             cols = [
-                f"Day {day_num:03d}",
                 str(w.get("hanzi") or ""),
+                f"Day {day_num:03d}",
                 str(w.get("pinyin") or ""),
                 str(w.get("meaning") or ""),
                 str(w.get("example_zh") or ""),
