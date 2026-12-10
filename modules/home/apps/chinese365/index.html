@@ -255,11 +255,39 @@
       transition: border-color 0.12s;
     }
     .vocab-item:hover { border-color: var(--accent); }
+    .vocab-item.dup { border-color: rgba(212, 163, 75, 0.55); }
     .vocab-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
     .vocab-hz { font-family: var(--hanzi); font-size: 24px; font-weight: 600; }
     .vocab-py { font-size: 12px; }
     .vocab-en { color: var(--green); font-size: 12px; margin-top: 2px; }
     .vocab-hint { color: var(--overlay1); font-size: 11px; margin-top: 4px; }
+    .vocab-badge {
+      display: inline-block;
+      margin-top: 5px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      border: 1px solid var(--border);
+    }
+    .vocab-badge.dup {
+      color: var(--yellow);
+      border-color: rgba(212, 163, 75, 0.5);
+      background: rgba(212, 163, 75, 0.12);
+    }
+    .vocab-badge.in-anki {
+      color: var(--green);
+      border-color: rgba(59, 179, 106, 0.45);
+      background: rgba(59, 179, 106, 0.12);
+    }
+    .vocab-banner {
+      margin-bottom: 12px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: rgba(212, 163, 75, 0.12);
+      border: 1px solid rgba(212, 163, 75, 0.45);
+      color: var(--yellow);
+      font-size: 12px;
+    }
     .vocab-ex { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); font-size: 12px; color: var(--subtext0); }
     .vocab-ex-zh { font-family: var(--hanzi); font-size: 15px; color: var(--text); }
 
@@ -418,6 +446,7 @@
             <button id="completeDayBtn" class="success">✓ Mark Day Done</button>
           </div>
         </div>
+        <div id="vocabBanner"></div>
         <div id="vocabBody" class="vocab-grid"></div>
       </section>
 
@@ -539,6 +568,7 @@
     const state = {
       status: null,
       day: 1,
+      dayPayload: null,
       lesson: null,
       leeches: [],
       leechStory: null,
@@ -701,6 +731,7 @@
       const phase = payload.phase || {};
       $("phaseLabel").textContent = `Month ${phase.month || 1} — ${phase.theme || ""} (${phase.cefr || ""})`;
 
+      state.dayPayload = payload;
       const lesson = payload.lesson;
       state.lesson = lesson;
       $("completeDayBtn").textContent = payload.completed ? "✓ Completed" : "✓ Mark Day Done";
@@ -711,6 +742,7 @@
             <p class="muted">Day ${payload.day} hasn't been compiled yet.</p>
             <button class="primary mt-2" onclick="generateCurrentDay()">Generate Day ${payload.day} with Gemini API</button>
           </div>`;
+        $("vocabBanner").innerHTML = "";
         $("vocabBody").innerHTML = `<div class="muted">No words yet.</div>`;
         $("grammarBody").innerHTML = `<div class="muted">Generate Day ${payload.day} to see its grammar pattern.</div>`;
         $("mediaBody").innerHTML = phase.url
@@ -729,16 +761,30 @@
         <div id="storySentences">${renderSentencesHtml(story.sentences || [], "main")}</div>`;
       bindTokenHandlers($("readerBody"));
 
-      $("vocabBody").innerHTML = (lesson.vocab || []).map((w) => `
-        <div class="vocab-item" data-speak="${esc(w.hanzi)}">
+      const dupSet = new Set(payload.duplicate_words || []);
+      const ankiSet = new Set(payload.in_anki_words || []);
+      $("vocabBanner").innerHTML = dupSet.size > 0
+        ? `<div class="vocab-banner">${dupSet.size} word(s) already exist in Anki or earlier days (${esc(Array.from(dupSet).join(", "))}). Click <b>↻ Generate Day</b> to replace them with fresh words.</div>`
+        : "";
+
+      $("vocabBody").innerHTML = (lesson.vocab || []).map((w) => {
+        const isDup = dupSet.has(w.hanzi);
+        const isInAnki = ankiSet.has(w.hanzi);
+        const badge = isDup
+          ? `<span class="vocab-badge dup">Already in Anki / prior day</span>`
+          : (isInAnki ? `<span class="vocab-badge in-anki">In Anki</span>` : "");
+        return `
+        <div class="vocab-item${isDup ? " dup" : ""}" data-speak="${esc(w.hanzi)}">
           <div class="vocab-top">
             <span class="vocab-hz">${esc(w.hanzi)}</span>
             <span class="vocab-py">${colorPinyin(w.pinyin)}</span>
           </div>
           <div class="vocab-en">${esc(w.meaning)}</div>
+          ${badge}
           ${w.component_hint ? `<div class="vocab-hint">${esc(w.component_hint)}</div>` : ""}
           ${w.example_zh ? `<div class="vocab-ex" data-speak="${esc(w.example_zh)}"><div class="vocab-ex-zh">${esc(w.example_zh)}</div><div>${esc(w.example_en || "")}</div></div>` : ""}
-        </div>`).join("");
+        </div>`;
+      }).join("");
 
       const g = lesson.grammar || {};
       $("grammarBody").innerHTML = `
@@ -904,7 +950,7 @@
       state.showEn = !state.showEn;
       $("enToggleBtn").textContent = `EN: ${state.showEn ? "On" : "Off"}`;
       $("enToggleBtn").classList.toggle("active", state.showEn);
-      if (state.lesson) renderLesson({ day: state.day, exists: true, completed: (state.status?.completed_days || []).includes(state.day), phase: { month: state.lesson.month, theme: state.lesson.theme }, lesson: state.lesson });
+      if (state.dayPayload) renderLesson(state.dayPayload);
       if (state.leechStory) renderLeechStory(state.leechStory);
     };
 
@@ -961,6 +1007,7 @@
           }
         }
         toast(`Anki synced: +${res.added} added, ${res.unsuspended} unsuspended in '${res.deck}'.`);
+        await loadDay(state.day);
         await loadStatus();
       } catch (e) {
         toast(e.message, true);
@@ -1077,6 +1124,7 @@
           }),
         });
         await loadStatus();
+        await loadDay(state.day);
         await loadLeeches();
         closeModals();
         toast("Settings saved.");

@@ -473,6 +473,29 @@ def compute_i_plus_one_coverage(sentences: list[dict[str, Any]], allowed_words: 
     return known_c / len(chars)
 
 
+def find_vocab_duplicates(vocab: Any, forbidden_words: set[str]) -> tuple[list[dict[str, Any]], list[str]]:
+    if not isinstance(vocab, list):
+        return [], []
+    clean: list[dict[str, Any]] = []
+    seen_hz: set[str] = set()
+    dups: list[str] = []
+    for w in vocab:
+        if not isinstance(w, dict):
+            continue
+        hz = str(w.get("hanzi") or "").strip()
+        if not hz:
+            continue
+        if hz in seen_hz:
+            dups.append(hz)
+            continue
+        seen_hz.add(hz)
+        if hz in forbidden_words:
+            dups.append(hz)
+        else:
+            clean.append(w)
+    return clean, dups
+
+
 def generate_day_lesson(day: int) -> dict[str, Any]:
     if not (1 <= day <= 365):
         raise HTTPException(status_code=400, detail="Day must be between 1 and 365.")
@@ -482,6 +505,14 @@ def generate_day_lesson(day: int) -> dict[str, Any]:
     phase = phase_for_day(day, blueprint)
     bp_grammar = grammar_for_day(day, blueprint)
     prior_words, by_day = collect_prior_vocab(day)
+    anki_words = fetch_anki_known_words(exclude_day=day)
+    forbidden_list = list(prior_words)
+    seen_forbidden = set(prior_words)
+    for w in sorted(anki_words):
+        if w not in seen_forbidden:
+            seen_forbidden.add(w)
+            forbidden_list.append(w)
+    forbidden_words = seen_forbidden
     review_words = pick_spaced_review_words(day, by_day)
 
     month = min(12, max(1, ((day - 1) // 30) + 1))
@@ -489,7 +520,7 @@ def generate_day_lesson(day: int) -> dict[str, Any]:
         "6-9 sentences (110-180 chars)" if day <= 120 else "8-12 sentences (180-280 chars)"
     )
 
-    known_preview = ", ".join(prior_words[-220:]) if prior_words else "(Day 1 — start with core survival words)"
+    known_preview = ", ".join(forbidden_list[-350:]) if forbidden_list else "(Day 1 — start with core survival words)"
     review_preview = ", ".join(review_words) if review_words else "(none yet)"
     grammar_hint = json.dumps(bp_grammar, ensure_ascii=False) if bp_grammar else "Choose the next logical high-frequency spoken Mandarin grammar pattern for this day."
     tone_note = (
@@ -511,15 +542,15 @@ Suggested media source for this phase: {phase.get('channel')} ({phase.get('url')
 Grammar guidance: {grammar_hint}
 {tone_note}
 
-Previously taught vocabulary (DO NOT repeat these as new vocab):
+FORBIDDEN WORDS for "vocab" (already taught in earlier days OR already in the learner's Anki deck — DO NOT put ANY of these in "vocab", though you may freely use them in the story):
 {known_preview}
 
 Spaced-repetition review words to weave naturally into today's story:
 {review_preview}
 
 Requirements:
-1. Pick exactly 8 high-frequency, practical NEW spoken Mandarin words fitting Day {day} (avoid duplicates from prior vocab).
-2. Write ONE engaging, connected mini-story or 2-person dialogue ({story_len}) that uses ALL 8 new words + as many of the review words as natural, while keeping ≥90% of other words within previously taught vocabulary or basic A1 glue words.
+1. Pick exactly 8 brand-new, high-frequency spoken Mandarin words fitting Day {day}. Every single "hanzi" in "vocab" MUST be distinct and MUST NOT appear anywhere in FORBIDDEN WORDS above.
+2. Write ONE engaging, connected mini-story or 2-person dialogue ({story_len}) that uses ALL 8 new words + as many of the review words as natural, while keeping ≥90% of other words within previously taught/Anki vocabulary or basic A1 glue words.
 3. For EVERY sentence in the story, provide a `tokens` array splitting the sentence cleanly into words/punctuation so the UI can show instant hover pinyin & English! Punctuation tokens have empty pinyin/en.
 4. Return ONLY valid JSON matching this exact schema:
 {{
@@ -582,21 +613,50 @@ Requirements:
     if not isinstance(parsed, dict) or not parsed.get("vocab") or not (parsed.get("story") or {}).get("sentences"):
         raise HTTPException(status_code=502, detail="Gemini returned an incomplete lesson structure.")
 
+    # Reject and repair any vocab items that duplicate prior days or existing Anki cards
+    for _attempt in range(2):
+        clean_vocab, dups = find_vocab_duplicates(parsed.get("vocab"), forbidden_words)
+        if not dups and len(clean_vocab) >= 8:
+            parsed["vocab"] = clean_vocab[:8]
+            break
+
+        kept_hz = [str(w.get("hanzi") or "").strip() for w in clean_vocab]
+        needed = max(0, 8 - len(clean_vocab))
+        repair_prompt = (
+            f"Validation error in Day {day} JSON:\n"
+            f"- Forbidden/duplicate words that MUST BE REMOVED from `vocab`: {', '.join(dups) or '(none)'}\n"
+            f"- Keep these valid new words ({len(kept_hz)}): {', '.join(kept_hz) or '(none)'}\n"
+            f"- Pick {needed} DIFFERENT high-frequency HSK 1-3 words NOT in this forbidden list: {known_preview}\n"
+            f"Return the COMPLETE corrected JSON with exactly 8 unique non-forbidden words in `vocab` and update `story` so all 8 final words appear naturally.\n\n"
+            f"Current JSON:\n{json.dumps(parsed, ensure_ascii=False)}"
+        )
+        try:
+            reparsed, used_model = call_gemini_json(repair_prompt, system_instruction=system_inst, temperature=0.55)
+            if isinstance(reparsed, dict) and reparsed.get("vocab") and (reparsed.get("story") or {}).get("sentences"):
+                parsed = reparsed
+        except Exception:
+            break
+    else:
+        clean_vocab, dups = find_vocab_duplicates(parsed.get("vocab"), forbidden_words)
+        if not dups and clean_vocab:
+            parsed["vocab"] = clean_vocab[:8]
+
     new_words = {str(w.get("hanzi") or "").strip() for w in parsed.get("vocab", []) if w.get("hanzi")}
-    allowed = set(prior_words) | new_words
-    cov = compute_i_plus_one_coverage(parsed["story"]["sentences"], allowed) if prior_words else 1.0
+    allowed = set(prior_words) | anki_words | new_words
+    cov = compute_i_plus_one_coverage(parsed["story"]["sentences"], allowed) if (prior_words or anki_words) else 1.0
 
     # If Day > 5 has too many unfamiliar words, do one tighter rewrite pass of the story
     if day > 5 and cov < 0.72:
         retry_prompt = (
             f"The previous Day {day} story used too many advanced words (coverage={cov:.0%}). "
-            f"Rewrite ONLY the JSON object keeping the exact same vocab/grammar, but make the story "
-            f"much simpler so at least 90% of words come from: {', '.join(list(allowed)[-260:])}.\n\n"
+            f"Rewrite ONLY the `story` inside the JSON object keeping the exact same 8 `vocab` items and `grammar`, "
+            f"making the story simpler so at least 90% of words come from: {', '.join(list(allowed)[-260:])}.\n\n"
             f"Original JSON:\n{json.dumps(parsed, ensure_ascii=False)}"
         )
         try:
             reparsed, used_model = call_gemini_json(retry_prompt, system_instruction=system_inst, temperature=0.45)
             if isinstance(reparsed, dict) and (reparsed.get("story") or {}).get("sentences"):
+                reparsed["vocab"] = parsed["vocab"]
                 parsed = reparsed
                 cov = compute_i_plus_one_coverage(parsed["story"]["sentences"], allowed)
         except Exception:
@@ -651,13 +711,13 @@ def probe_anki() -> dict[str, Any]:
 
     for url in candidates:
         try:
-            ver = anki_invoke("version", url=url, timeout=1.2)
+            ver = anki_invoke("version", url=url, timeout=2.5)
             if isinstance(ver, int):
                 deck = state.get("anki_deck") or "Chinese 365"
-                due_cards = anki_invoke("findCards", {"query": f'deck:"{deck}" is:due'}, url=url, timeout=2.0) or []
-                all_due = anki_invoke("findCards", {"query": "is:due"}, url=url, timeout=2.0) or []
+                due_cards = anki_invoke("findCards", {"query": f'deck:"{deck}" is:due'}, url=url, timeout=4.0) or []
+                all_due = anki_invoke("findCards", {"query": "is:due"}, url=url, timeout=4.0) or []
                 leech_query = state.get("anki_leech_query") or "rated:3:1"
-                leech_cards = anki_invoke("findCards", {"query": leech_query}, url=url, timeout=2.0) or []
+                leech_cards = anki_invoke("findCards", {"query": leech_query}, url=url, timeout=4.0) or []
                 return {
                     "connected": True,
                     "url": url,
@@ -682,6 +742,73 @@ def strip_anki_field(val: str) -> str:
     txt = TAG_RE.sub(" ", txt)
     txt = html.unescape(txt)
     return re.sub(r"\s+", " ", txt).strip()
+
+
+def extract_cjk_vocab_from_fields(fields: dict[str, Any]) -> str:
+    word_keys = ("Hanzi", "Simplified", "Word", "Expression", "Vocabulary", "Target", "Front")
+    for k in word_keys:
+        if k in fields:
+            cleaned = strip_anki_field(fields[k].get("value", ""))
+            m = CJK_RE.findall(cleaned)
+            if m:
+                word = "".join(m)
+                if 1 <= len(word) <= 8:
+                    return word
+    for fobj in fields.values():
+        cleaned = strip_anki_field(fobj.get("value", ""))
+        m = CJK_RE.findall(cleaned)
+        if m:
+            word = "".join(m)
+            if 1 <= len(word) <= 6:
+                return word
+    return ""
+
+
+def fetch_anki_known_words(exclude_day: int | None = None, limit_other_decks: int = 800) -> set[str]:
+    status = probe_anki()
+    if not status.get("connected"):
+        return set()
+    url = status["url"]
+    state = load_state()
+    deck = state.get("anki_deck") or "Chinese 365"
+    exclude_tag = f"chinese365::day{exclude_day:03d}" if exclude_day is not None else ""
+
+    known: set[str] = set()
+    try:
+        deck_note_ids = anki_invoke("findNotes", {"query": f'deck:"{deck}"'}, url=url, timeout=4.0) or []
+        for i in range(0, len(deck_note_ids), 250):
+            batch = deck_note_ids[i:i + 250]
+            infos = anki_invoke("notesInfo", {"notes": batch}, url=url, timeout=6.0) or []
+            for info in infos:
+                tags = info.get("tags") or []
+                if exclude_tag and exclude_tag in tags:
+                    other_day_tags = [t for t in tags if t.startswith("chinese365::day") and t != exclude_tag]
+                    if not other_day_tags:
+                        continue
+                word = extract_cjk_vocab_from_fields(info.get("fields") or {})
+                if word:
+                    known.add(word)
+    except Exception:
+        pass
+
+    try:
+        other_cards = anki_invoke(
+            "findCards",
+            {"query": f'-deck:"{deck}" -is:suspended re:[一-龥]'},
+            url=url,
+            timeout=4.0,
+        ) or []
+        for i in range(0, min(len(other_cards), limit_other_decks), 250):
+            batch = other_cards[i:i + 250]
+            infos = anki_invoke("cardsInfo", {"cards": batch}, url=url, timeout=6.0) or []
+            for info in infos:
+                word = extract_cjk_vocab_from_fields(info.get("fields") or {})
+                if word:
+                    known.add(word)
+    except Exception:
+        pass
+
+    return known
 
 
 def extract_cjk_word_from_card(card_info: dict[str, Any]) -> dict[str, Any] | None:
@@ -729,8 +856,8 @@ def extract_cjk_word_from_card(card_info: dict[str, Any]) -> dict[str, Any] | No
     }
 
 
-def fetch_anki_leeches(limit: int = 12) -> list[dict[str, Any]]:
-    status = probe_anki()
+def fetch_anki_leeches(limit: int = 12, status: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    status = status or probe_anki()
     if not status.get("connected"):
         return []
     url = status["url"]
@@ -745,10 +872,10 @@ def fetch_anki_leeches(limit: int = 12) -> list[dict[str, Any]]:
 
     for q in queries:
         try:
-            card_ids = anki_invoke("findCards", {"query": q}, url=url, timeout=2.5) or []
+            card_ids = anki_invoke("findCards", {"query": q}, url=url, timeout=4.0) or []
             if not card_ids:
                 continue
-            infos = anki_invoke("cardsInfo", {"cards": card_ids[:60]}, url=url, timeout=4.0) or []
+            infos = anki_invoke("cardsInfo", {"cards": card_ids[:60]}, url=url, timeout=6.0) or []
             infos.sort(key=lambda c: int(c.get("lapses") or 0), reverse=True)
             for info in infos:
                 extracted = extract_cjk_word_from_card(info)
@@ -944,12 +1071,31 @@ def api_get_day(day: int) -> dict[str, Any]:
     state = load_state()
     bp = load_blueprint()
     phase = phase_for_day(day, bp)
+
+    duplicate_words: list[str] = []
+    in_anki_words: list[str] = []
+    if data:
+        prior_words, _ = collect_prior_vocab(day)
+        anki_prior = fetch_anki_known_words(exclude_day=day)
+        anki_all = fetch_anki_known_words(exclude_day=None)
+        forbidden = set(prior_words) | anki_prior
+        for w in data.get("vocab", []):
+            hz = str(w.get("hanzi") or "").strip()
+            if not hz:
+                continue
+            if hz in forbidden:
+                duplicate_words.append(hz)
+            if hz in anki_all:
+                in_anki_words.append(hz)
+
     return {
         "day": day,
         "exists": data is not None,
         "completed": day in state.get("completed_days", []),
         "phase": phase,
         "lesson": data,
+        "duplicate_words": duplicate_words,
+        "in_anki_words": in_anki_words,
     }
 
 
@@ -1018,7 +1164,7 @@ def api_cancel_batch() -> dict[str, Any]:
 @app.get("/api/anki/leeches")
 def api_get_leeches() -> dict[str, Any]:
     status = probe_anki()
-    leeches = fetch_anki_leeches(limit=12) if status.get("connected") else []
+    leeches = fetch_anki_leeches(limit=12, status=status) if status.get("connected") else []
     latest_story = None
     existing = sorted(LEECHES_DIR.glob("*.json"), reverse=True)
     if existing:
