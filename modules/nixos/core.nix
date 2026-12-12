@@ -3,11 +3,6 @@
 {
   boot.loader.efi.canTouchEfiVariables = true;
   boot.kernelParams = [ ];
-  boot.loader.systemd-boot = {
-    enable = true;
-    configurationLimit = 20;
-    editor = false;
-  };
 
   zramSwap.enable = true;
 

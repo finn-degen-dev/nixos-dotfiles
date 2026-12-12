@@ -6,7 +6,7 @@
 # nixos-dotfiles
 
 **Declarative NixOS + Hyprland (Lua) workstation for `nixos-btw`**  
-Single-palette theming · Kernel/SSH hardening · Hybrid Intel/NVIDIA power states · CI-cached builds
+Single-palette theming · Kernel & firewall hardening · Hybrid Intel/NVIDIA power states · CI-cached builds
 
 [![NixOS](https://img.shields.io/badge/NixOS-Unstable-5277C3?style=for-the-badge&logo=nixos&logoColor=white)](https://nixos.org/)
 [![Hyprland](https://img.shields.io/badge/Hyprland-Lua%20Config-58E1FF?style=for-the-badge&logo=hyprland&logoColor=black)](https://hyprland.org/)
@@ -42,7 +42,6 @@ All components—Hyprland, Waybar, ReGreet, Kitty, Alacritty, Neovim, LibreWolf 
       <p align="center"><b>Launcher & System Menus</b> — Vicinae scripts for power profiles, Multi-monitor layouts, OCR, and QR scanning</p>
     </td>
     <td width="50%">
-      <!-- Optional 4th screenshot (e.g. LibreWolf minimal CSS or Waybar Bluetooth/USB menu) -->
       <p><b>Live-Reloadable Configs</b></p>
       <p>Configs under <code>config/</code> (<code>hypr</code>, <code>waybar</code>, <code>vicinae</code>, <code>nvim</code>) use <code>mkOutOfStoreSymlink</code> so changes take effect immediately without rebuilding the Nix store.</p>
     </td>
@@ -58,7 +57,7 @@ All components—Hyprland, Waybar, ReGreet, Kitty, Alacritty, Neovim, LibreWolf 
 | **Window Manager** | Hyprland 0.57+ configured in **Lua**, 3-finger pinch resize, scratchpad rules | [`config/hypr/hyprland.lua`](config/hypr/hyprland.lua) |
 | **Status Bar & Hardware** | Unified Python Waybar daemon (BlueZ `busctl`, UPower, `sysfs`, USB/SD eject) | [`config/waybar/scripts/devices.py`](config/waybar/scripts/devices.py) |
 | **GPU & Power** | Intel iGPU Wayland + NVIDIA `D3cold` offload; 4-mode power state machine | [`modules/nixos/gpu.nix`](modules/nixos/gpu.nix) · [`power-mode.sh`](config/vicinae/scripts/power-mode.sh) |
-| **Security & Secrets** | `nftables`, hardened OpenSSH, strict `sysctl`, `sops-nix` + `age` | [`modules/nixos/security.nix`](modules/nixos/security.nix) · [`.sops.yaml`](.sops.yaml) |
+| **Security & Secrets** | `nftables`, strict `sysctl`, no exposed SSH, `sops-nix` + `age` | [`modules/nixos/security.nix`](modules/nixos/security.nix) · [`.sops.yaml`](.sops.yaml) |
 | **Browser & Webapps** | LibreWolf minimal CSS + policy-enforced addons; isolated Chrome webapps | [`modules/home/apps/librewolf.nix`](modules/home/apps/librewolf.nix) · [`webapps.nix`](modules/home/apps/webapps.nix) |
 | **CI & Updates** | Weekly GitHub Actions + Cachix build for heavy overlays (`nchat`, `concord`, `aseprite`) | [`maintenance.yml`](.github/workflows/maintenance.yml) · [`system-update.sh`](config/vicinae/scripts/system-update.sh) |
 
@@ -67,10 +66,10 @@ All components—Hyprland, Waybar, ReGreet, Kitty, Alacritty, Neovim, LibreWolf 
 ## Engineering Highlights
 
 ### Security & Secret Management
-* **Network & SSH:** Stateful `nftables` firewall with refused packet logging; OpenSSH locked to `publickey` auth (`PermitRootLogin no`, AEAD/ETM ciphers, forwarding disabled).
+* **Network & Firewall:** Stateful `nftables` firewall with refused packet logging and no exposed SSH server.
 * **Kernel Hardening:** `rp_filter`, `tcp_syncookies`, `kptr_restrict=2`, `dmesg_restrict=1`, `yama.ptrace_scope=1`, `unprivileged_bpf_disabled=1`, `perf_event_paranoid=3`, `vm.mmap_rnd_bits=32`, protected links/FIFOs, and blacklisted legacy filesystems (`cramfs`, `ecryptfs`, `hfs*`, `udf`).
 * **Zero-Store-Leak Secrets:** `secrets/secrets.yaml` is encrypted with `age` (`sops-nix`) and rendered to `0600` runtime configs on activation (e.g., `gen-aerc-accounts.py` for Gmail).
-* **Signed Builds & Scoped `sudo`:** `require-sigs = true` enforced; `@wheel` requires passwords except one explicitly scoped command (`smbios-battery-ctl`).
+* **Signed Builds & Strict `sudo`:** `require-sigs = true` enforced; `@wheel` requires password authentication with no `NOPASSWD` exceptions.
 
 ### Hybrid Intel / NVIDIA & Power State Machine
 * **iGPU-First Desktop:** Hyprland binds strictly to `/dev/dri/intel-igpu` (`AQ_DRM_DEVICES`) so the NVIDIA dGPU sleeps in `D3cold` until explicitly offloaded via a custom `nvidia-offload` wrapper (Unity, Blender, Kdenlive, OBS, Onshape WebGL).
@@ -91,8 +90,9 @@ All components—Hyprland, Waybar, ReGreet, Kitty, Alacritty, Neovim, LibreWolf 
 ├── flake.nix                  # Inputs, custom overlays, nixosConfigurations.nixos-btw
 ├── configuration.nix          # System imports & host settings
 ├── home.nix                   # Home Manager imports
-├── lib/                       # meta.nix & palette.nix
+├── lib/                       # meta.nix, nvidia.nix, palette.nix
 ├── modules/
-│   ├── nixos/                 # core, security, gpu, desktop, audio, flatpak, ios, icloud
-│   └── home/                  # desktop, terminal, sops, apps (comms, karaoke, unity, etc.)
+│   ├── nixos/                 # core, nix, security, networking, power, gpu, eac, desktop, audio, flatpak, storage, ios
+│   └── home/                  # desktop, terminal, dev, sops, apps (comms, karaoke, video-pipeline, chinese365, etc.)
+├── templates/                 # python, csharp, node devShell templates
 └── config/                    # hypr, nvim, vicinae, waybar (out-of-store symlinked)

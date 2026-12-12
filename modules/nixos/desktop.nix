@@ -253,8 +253,6 @@ in
   };
 
   environment.systemPackages = with pkgs; [
-    file-roller
-    qt5.qtgraphicaleffects
     system-config-printer
     (writeShellScriptBin "polkit-gnome-agent" ''
       exec ${polkit_gnome}/libexec/polkit-gnome-authentication-agent-1 "$@"

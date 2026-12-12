@@ -6,7 +6,7 @@
 # nixos-dotfiles
 
 **Deklarative NixOS- + Hyprland-Workstation (Lua) für Host `nixos-btw`**  
-Einheitliche Farbpalette · Kernel-/SSH-Hardening · Hybride Intel/NVIDIA-Power-States · CI-gecachte Builds
+Einheitliche Farbpalette · Kernel-/Firewall-Hardening · Hybride Intel/NVIDIA-Power-States · CI-gecachte Builds
 
 [![NixOS](https://img.shields.io/badge/NixOS-Unstable-5277C3?style=for-the-badge&logo=nixos&logoColor=white)](https://nixos.org/)
 [![Hyprland](https://img.shields.io/badge/Hyprland-Lua%20Config-58E1FF?style=for-the-badge&logo=hyprland&logoColor=black)](https://hyprland.org/)
@@ -57,7 +57,7 @@ Alle Komponenten – Hyprland, Waybar, ReGreet, Kitty, Alacritty, Neovim (Catppu
 | **Window Manager** | Hyprland 0.57+ in **Lua**, 3-Finger-Pinch-Resize, Scratchpad-Regeln | [`config/hypr/hyprland.lua`](config/hypr/hyprland.lua) |
 | **Statusbar & Hardware** | Einheitlicher Python-Waybar-Daemon (BlueZ `busctl`, UPower, `sysfs`, USB/SD-Eject) | [`config/waybar/scripts/devices.py`](config/waybar/scripts/devices.py) |
 | **GPU & Power** | Intel-iGPU-Wayland + NVIDIA-`D3cold`-Offload; 4-Modi-Power-State-Machine | [`modules/nixos/gpu.nix`](modules/nixos/gpu.nix) · [`power-mode.sh`](config/vicinae/scripts/power-mode.sh) |
-| **Sicherheit & Secrets** | `nftables`, gehärtetes OpenSSH, striktes `sysctl`, `sops-nix` + `age` | [`modules/nixos/security.nix`](modules/nixos/security.nix) · [`.sops.yaml`](.sops.yaml) |
+| **Sicherheit & Secrets** | `nftables`, striktes `sysctl`, kein exponiertes SSH, `sops-nix` + `age` | [`modules/nixos/security.nix`](modules/nixos/security.nix) · [`.sops.yaml`](.sops.yaml) |
 | **Browser & Webapps** | Minimales LibreWolf-CSS + Policy-Addons; isolierte Chrome-Webapps | [`modules/home/apps/librewolf.nix`](modules/home/apps/librewolf.nix) · [`webapps.nix`](modules/home/apps/webapps.nix) |
 | **CI & Updates** | Wöchentliche GitHub Actions + Cachix für schwere Overlays (`nchat`, `concord`, `aseprite`) | [`maintenance.yml`](.github/workflows/maintenance.yml) · [`system-update.sh`](config/vicinae/scripts/system-update.sh) |
 
@@ -66,10 +66,10 @@ Alle Komponenten – Hyprland, Waybar, ReGreet, Kitty, Alacritty, Neovim (Catppu
 ## Technische Details
 
 ### Sicherheit & Secret-Management
-* **Netzwerk & SSH:** Zustandsbehaftete `nftables`-Firewall mit Paket-/Verbindungs-Logging; OpenSSH auf Public-Key-Auth beschränkt (`PermitRootLogin no`, AEAD/ETM-Chiffren, Forwarding deaktiviert).
+* **Netzwerk & Firewall:** Zustandsbehaftete `nftables`-Firewall mit Paket-/Verbindungs-Logging und ohne exponierten SSH-Server.
 * **Kernel-Hardening:** Strikte `sysctl`-Defaults (`rp_filter`, `tcp_syncookies`, `kptr_restrict=2`, `dmesg_restrict=1`, `yama.ptrace_scope=1`, `unprivileged_bpf_disabled=1`, `perf_event_paranoid=3`, `vm.mmap_rnd_bits=32`, geschützte Links/FIFOs) sowie Blacklist für Legacy-Dateisysteme (`cramfs`, `ecryptfs`, `hfs*`, `udf`).
 * **Secrets ohne Store-Leak:** `secrets/secrets.yaml` ist mit `age` (`sops-nix`) verschlüsselt und wird bei Aktivierung sicher in Laufzeitdateien mit `0600`-Rechten gerendert (z. B. `gen-aerc-accounts.py` für Gmail).
-* **Signierte Builds & enges `sudo`:** `require-sigs = true` aktiv; `@wheel` verlangt Passwortabfrage bis auf ein explizit begrenztes Kommando (`smbios-battery-ctl`).
+* **Signierte Builds & striktes `sudo`:** `require-sigs = true` aktiv; `@wheel` verlangt durchgängig Passwortabfrage ohne `NOPASSWD`-Ausnahmen.
 
 ### Hybride Intel/NVIDIA-GPU & Power-Management
 * **iGPU-First-Desktop:** Hyprland läuft strikt auf `/dev/dri/intel-igpu` (`AQ_DRM_DEVICES`), sodass die NVIDIA-dGPU im Leerlauf in `D3cold` schläft und nur über einen eigenen `nvidia-offload`-Wrapper aktiviert wird (Unity, Blender, Kdenlive, OBS, Onshape WebGL).
@@ -90,8 +90,9 @@ Alle Komponenten – Hyprland, Waybar, ReGreet, Kitty, Alacritty, Neovim (Catppu
 ├── flake.nix                  # Inputs, Custom-Overlays, nixosConfigurations.nixos-btw
 ├── configuration.nix          # NixOS-Systemkonfiguration
 ├── home.nix                   # Home-Manager-Einstiegspunkt
-├── lib/                       # meta.nix & palette.nix
+├── lib/                       # meta.nix, nvidia.nix, palette.nix
 ├── modules/
-│   ├── nixos/                 # core, security, gpu, desktop, audio, flatpak, ios, icloud
-│   └── home/                  # desktop, terminal, sops, apps (comms, karaoke, unity, etc.)
+│   ├── nixos/                 # core, nix, security, networking, power, gpu, eac, desktop, audio, flatpak, storage, ios
+│   └── home/                  # desktop, terminal, dev, sops, apps (comms, karaoke, video-pipeline, chinese365, etc.)
+├── templates/                 # python, csharp, node devShell-Templates
 └── config/                    # hypr, nvim, vicinae, waybar (out-of-store verlinkt)

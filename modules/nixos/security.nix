@@ -3,7 +3,7 @@
 {
   networking.firewall = {
     enable = true;
-    allowedTCPPorts = [ 22 53317 ];
+    allowedTCPPorts = [ 53317 ];
     allowedUDPPorts = [ 53317 ];
     # Allow router IGMP queries so Wi-Fi/LAN multicast (LocalSend 224.0.0.167) stays subscribed
     extraInputRules = ''
@@ -11,32 +11,6 @@
     '';
     logRefusedPackets = true;
     logRefusedConnections = true;
-  };
-
-  services.openssh = {
-    enable = true;
-    settings = {
-      PasswordAuthentication = false;
-      KbdInteractiveAuthentication = false;
-      PermitRootLogin = "no";
-    };
-    extraConfig = ''
-      Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
-      MACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-128-etm@openssh.com
-      KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512
-      AuthenticationMethods publickey
-      MaxAuthTries 3
-      LoginGraceTime 30
-      ClientAliveInterval 300
-      ClientAliveCountMax 2
-      X11Forwarding no
-      AllowAgentForwarding no
-      AllowStreamLocalForwarding no
-      AllowTcpForwarding no
-      PermitEmptyPasswords no
-      PermitUserEnvironment no
-      PrintMotd no
-    '';
   };
 
   nix.settings = {

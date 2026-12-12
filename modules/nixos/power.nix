@@ -1,4 +1,4 @@
-{ pkgs, meta, ... }:
+{ pkgs, ... }:
 
 let
   powerSupplyPerms = pkgs.writeShellScript "power-supply-perms" ''
@@ -73,20 +73,4 @@ in
     ACTION=="add|bind|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", TEST=="power/control", ATTR{power/control}="on"
     LABEL="usb_pm_end"
   '';
-
-  environment.systemPackages = [
-    pkgs.libsmbios
-  ];
-
-  security.sudo.extraRules = [
-    {
-      users = [ meta.username ];
-      commands = [
-        {
-          command = "${pkgs.libsmbios}/bin/smbios-battery-ctl";
-          options = [ "NOPASSWD" ];
-        }
-      ];
-    }
-  ];
 }

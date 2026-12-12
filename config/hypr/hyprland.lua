@@ -8,7 +8,6 @@ local mainMod = "SUPER"
 -- Environment & NVIDIA Driver Fixes
 -- ----------------------------------------------------------------------------
 hl.env("XDG_SESSION_TYPE", "wayland")
-hl.env("WLR_NO_HARDWARE_CURSORS", "1")
 hl.env("XCURSOR_SIZE", "24")
 hl.env("XCURSOR_THEME", "Bibata-Modern-Ice")
 hl.env("GTK_THEME", "Matcha-dark-aliz")

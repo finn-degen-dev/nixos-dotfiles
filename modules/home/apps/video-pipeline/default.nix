@@ -85,7 +85,7 @@ in
     };
   };
 
-  # Started and stopped on-demand by the OBS wrapper in misc.nix
+  # Started and stopped on-demand by the OBS wrapper in creative.nix
   systemd.user.services.vidpipe-obs-watch = {
     Unit = {
       Description = "OBS WebSocket & Hyprland Cursor Companion for vidpipe";
