@@ -7,6 +7,8 @@
     settings = {
       user.name = meta.gitName;
       user.email = meta.gitEmail;
+      pull.rebase = true;
+      rebase.autoStash = true;
       commit.template = "${config.xdg.configHome}/git/commit-template";
       credential.helper = "${pkgs.gh}/bin/gh auth git-credential";
       filter.lfs = {
