@@ -78,6 +78,5 @@ in
   environment.systemPackages = with pkgs; [
     nvidia-offload
     steam-run
-    cudatoolkit
   ];
 }

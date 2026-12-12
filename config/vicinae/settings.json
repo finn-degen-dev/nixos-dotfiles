@@ -36,9 +36,6 @@
             "paisa": {
                "alias": "finance"
             },
-            "ultrastar-karaoke-maker": {
-               "alias": "karaoke"
-            },
             "ultrastar-play": {
                "alias": "karaoke"
             },
@@ -46,9 +43,6 @@
                "alias": "karaoke"
             },
             "usdb-syncer": {
-               "alias": "karaoke"
-            },
-            "uskmaker": {
                "alias": "karaoke"
             },
             "waypaper": {

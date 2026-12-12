@@ -39,19 +39,22 @@
     '';
   };
 
-  nix.daemonCPUSchedPolicy = "idle";
-  nix.daemonIOSchedClass = "idle";
+  nix.daemonCPUSchedPolicy = "batch";
+  nix.daemonIOSchedClass = "best-effort";
+  nix.daemonIOSchedPriority = 7;
 
   nix.settings = {
     allowed-users = [ "@wheel" ];
     require-sigs = true;
 
-    max-jobs = 2;
-    cores = 4;
+    max-jobs = "auto";
+    cores = 0;
 
     http-connections = 50;
     max-substitution-jobs = 32;
     download-buffer-size = 67108864;
+    connect-timeout = 5;
+    narinfo-cache-negative-ttl = 60;
 
     extra-substituters = [
       "https://cache.nixos-cuda.org"
