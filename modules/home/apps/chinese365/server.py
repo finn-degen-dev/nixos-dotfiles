@@ -11,6 +11,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,11 @@ LEECHES_DIR = DATA_DIR / "leeches"
 STATE_FILE = DATA_DIR / "state.json"
 BLUEPRINT_JSON = DATA_DIR / "blueprint.json"
 BLUEPRINT_MD = DATA_DIR / "blueprint.md"
+STATS_CACHE_FILE = DATA_DIR / "stats_cache.json"
+NOTES_FILE = DATA_DIR / "notes.json"
+NOTES_MD = DATA_DIR / "notes.md"
+AI_INSIGHTS_FILE = DATA_DIR / "ai_insights.json"
+AI_INSIGHTS_MD = DATA_DIR / "ai-insights.md"
 
 GEMINI_KEYS_FILE = Path(os.environ.get("CHINESE365_GEMINI_KEYS_FILE") or "")
 OMNIROUTE_ENV = Path(os.environ.get("CHINESE365_OMNIROUTE_ENV") or (Path.home() / ".config" / "omniroute" / "sops.env"))
@@ -56,6 +62,8 @@ DEFAULT_MODELS = [
 DEFAULT_STATE: dict[str, Any] = {
     "current_day": 1,
     "completed_days": [],
+    "completion_dates": {},
+    "output_history": [],
     "anki_url": "http://127.0.0.1:8766",
     "anki_deck": "Chinese 365",
     "anki_leech_query": "rated:3:1",
@@ -85,6 +93,16 @@ CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 TAG_RE = re.compile(r"<[^>]+>")
 SOUND_RE = re.compile(r"\[sound:[^\]]+\]")
 
+STAGE_PRIORITY = {
+    "mature": 5,
+    "young": 4,
+    "learning": 3,
+    "new": 2,
+    "buried": 1,
+    "suspended": 0,
+    "not_in_anki": -1,
+}
+
 BATCH_LOCK = threading.Lock()
 BATCH_JOB: dict[str, Any] = {
     "running": False,
@@ -107,6 +125,13 @@ def ensure_dirs() -> None:
     LEECHES_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def write_json_atomic(path: Path, data: Any) -> None:
+    ensure_dirs()
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def load_state() -> dict[str, Any]:
     ensure_dirs()
     state = dict(DEFAULT_STATE)
@@ -117,14 +142,15 @@ def load_state() -> dict[str, Any]:
                 state.update(loaded)
         except Exception:
             pass
+    if not isinstance(state.get("completion_dates"), dict):
+        state["completion_dates"] = {}
+    if not isinstance(state.get("output_history"), list):
+        state["output_history"] = []
     return state
 
 
 def save_state(state: dict[str, Any]) -> None:
-    ensure_dirs()
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, STATE_FILE)
+    write_json_atomic(STATE_FILE, state)
 
 
 def load_blueprint() -> dict[str, Any]:
@@ -137,6 +163,119 @@ def load_blueprint() -> dict[str, Any]:
         except Exception:
             pass
     return {}
+
+
+def load_notes() -> dict[str, Any]:
+    ensure_dirs()
+    base: dict[str, Any] = {"word_notes": {}, "study_notes": []}
+    if NOTES_FILE.is_file():
+        try:
+            loaded = json.loads(NOTES_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                if isinstance(loaded.get("word_notes"), dict):
+                    base["word_notes"] = loaded["word_notes"]
+                if isinstance(loaded.get("study_notes"), list):
+                    base["study_notes"] = loaded["study_notes"]
+        except Exception:
+            pass
+    return base
+
+
+def write_notes_markdown(notes: dict[str, Any]) -> None:
+    lines = ["# Chinese 365 — Study & Word Notes", ""]
+    study_notes = notes.get("study_notes") or []
+    lines.append("## Study Journal")
+    if not study_notes:
+        lines.append("_No study notes yet._")
+    else:
+        for item in sorted(study_notes, key=lambda x: str(x.get("updated_at") or x.get("created_at") or ""), reverse=True):
+            title = str(item.get("title") or "Untitled Note")
+            cat = str(item.get("category") or "General")
+            stamp = str(item.get("updated_at") or item.get("created_at") or "")[:10]
+            words = item.get("words") or []
+            word_str = f" — Words: {', '.join(words)}" if words else ""
+            lines.append(f"### [{cat}] {title} ({stamp}){word_str}")
+            lines.append(str(item.get("body") or "").strip())
+            lines.append("")
+
+    word_notes = notes.get("word_notes") or {}
+    lines.extend(["", "## Word Notes"])
+    if not word_notes:
+        lines.append("_No word notes yet._")
+    else:
+        lines.extend([
+            "| Hanzi | Tags | Note | Updated |",
+            "| :--- | :--- | :--- | :--- |",
+        ])
+        for hz, entry in sorted(word_notes.items()):
+            note_txt = str(entry.get("note") or "").replace("\n", " ").replace("|", "\\|")
+            tags_txt = ", ".join(entry.get("tags") or [])
+            upd = str(entry.get("updated_at") or "")[:10]
+            lines.append(f"| {hz} | {tags_txt} | {note_txt} | {upd} |")
+    lines.append("")
+    NOTES_MD.write_text("\n".join(lines), encoding="utf-8")
+
+
+def save_notes(notes: dict[str, Any]) -> None:
+    write_json_atomic(NOTES_FILE, notes)
+    write_notes_markdown(notes)
+
+
+def load_stats_cache() -> dict[str, Any] | None:
+    if not STATS_CACHE_FILE.is_file():
+        return None
+    try:
+        data = json.loads(STATS_CACHE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def load_ai_insights() -> dict[str, Any] | None:
+    if not AI_INSIGHTS_FILE.is_file():
+        return None
+    try:
+        data = json.loads(AI_INSIGHTS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def write_ai_insights_markdown(insights: dict[str, Any]) -> None:
+    lines = [
+        "# Chinese 365 — AI Progress Coach",
+        "",
+        f"- **Generated:** {insights.get('generated_at', '')}",
+        f"- **Model:** `{insights.get('model', '')}`",
+        f"- **Estimated Level:** {insights.get('cefr_estimate', '')}",
+        "",
+        f"## {insights.get('headline', 'Progress Diagnosis')}",
+        "",
+    ]
+    if insights.get("strengths"):
+        lines.append("### Strengths")
+        for s in insights["strengths"]:
+            lines.append(f"- {s}")
+        lines.append("")
+    if insights.get("bottlenecks"):
+        lines.append("### Bottlenecks")
+        for b in insights["bottlenecks"]:
+            lines.append(f"- {b}")
+        lines.append("")
+    if insights.get("note_synthesis"):
+        lines.extend(["### Synthesis of Your Notes", str(insights["note_synthesis"]), ""])
+    if insights.get("word_clusters"):
+        lines.append("### Word & Confusion Clusters")
+        for cl in insights["word_clusters"]:
+            wlist = ", ".join(cl.get("words") or [])
+            lines.append(f"- **{cl.get('title', '')}** ({wlist}): {cl.get('pattern', '')} — *{cl.get('memory_hook', '')}*")
+        lines.append("")
+    if insights.get("action_plan"):
+        lines.append("### 7-Day Action Plan")
+        for a in insights["action_plan"]:
+            lines.append(f"1. {a}")
+        lines.append("")
+    AI_INSIGHTS_MD.write_text("\n".join(lines), encoding="utf-8")
 
 
 def clean_key_token(token: str) -> str:
@@ -373,10 +512,7 @@ def write_day_markdown(data: dict[str, Any]) -> None:
 def save_day(data: dict[str, Any]) -> None:
     ensure_dirs()
     day = int(data["day"])
-    p = day_json_path(day)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, p)
+    write_json_atomic(day_json_path(day), data)
     write_day_markdown(data)
 
 
@@ -892,6 +1028,708 @@ def fetch_anki_leeches(limit: int = 12, status: dict[str, Any] | None = None) ->
     return leeches
 
 
+def classify_anki_card_stage(card_info: dict[str, Any]) -> str:
+    queue = int(card_info.get("queue") or 0)
+    ctype = int(card_info.get("type") or 0)
+    ivl = int(card_info.get("interval") or 0)
+    if queue == -1:
+        return "suspended"
+    if queue in (-2, -3):
+        return "buried"
+    if ctype == 0 or queue == 0:
+        return "new"
+    if ctype in (1, 3) or queue in (1, 3):
+        return "learning"
+    if ivl >= 21:
+        return "mature"
+    return "young"
+
+
+def compute_streaks(day_counts: dict[str, int]) -> tuple[int, int]:
+    active_dates = sorted(
+        dt.date.fromisoformat(d)
+        for d, c in day_counts.items()
+        if int(c or 0) > 0 and re.match(r"^\d{4}-\d{2}-\d{2}$", d)
+    )
+    if not active_dates:
+        return 0, 0
+
+    longest = 1
+    run = 1
+    for i in range(1, len(active_dates)):
+        if (active_dates[i] - active_dates[i - 1]).days == 1:
+            run += 1
+            if run > longest:
+                longest = run
+        else:
+            run = 1
+
+    today = dt.date.today()
+    active_set = set(active_dates)
+    cursor = today if today in active_set else (today - dt.timedelta(days=1))
+    current = 0
+    while cursor in active_set:
+        current += 1
+        cursor -= dt.timedelta(days=1)
+    return current, longest
+
+
+def sync_anki_detailed_stats() -> dict[str, Any] | None:
+    status = probe_anki()
+    if not status.get("connected"):
+        return None
+
+    url = status["url"]
+    state = load_state()
+    deck = state.get("anki_deck") or "Chinese 365"
+
+    reviews_today = 0
+    try:
+        rt = anki_invoke("getNumCardsReviewedToday", url=url, timeout=4.0)
+        if isinstance(rt, int):
+            reviews_today = rt
+    except Exception:
+        pass
+
+    anki_reviews_by_day: dict[str, int] = {}
+    try:
+        by_day = anki_invoke("getNumCardsReviewedByDay", url=url, timeout=6.0) or []
+        for pair in by_day:
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                dstr = str(pair[0])
+                if re.match(r"^\d{4}-\d{2}-\d{2}$", dstr):
+                    anki_reviews_by_day[dstr] = int(pair[1] or 0)
+    except Exception:
+        pass
+
+    deck_card_ids: list[int] = []
+    other_card_ids: list[int] = []
+    due_deck_ids: set[int] = set()
+    due_all_ids: set[int] = set()
+
+    try:
+        deck_card_ids = anki_invoke("findCards", {"query": f'deck:"{deck}"'}, url=url, timeout=6.0) or []
+    except Exception:
+        deck_card_ids = []
+    try:
+        other_card_ids = anki_invoke("findCards", {"query": f'-deck:"{deck}" re:[一-龥]'}, url=url, timeout=6.0) or []
+    except Exception:
+        other_card_ids = []
+    try:
+        due_deck_ids = set(anki_invoke("findCards", {"query": f'deck:"{deck}" is:due'}, url=url, timeout=4.0) or [])
+    except Exception:
+        due_deck_ids = set()
+    try:
+        due_all_ids = set(anki_invoke("findCards", {"query": "re:[一-龥] is:due"}, url=url, timeout=4.0) or [])
+    except Exception:
+        due_all_ids = set()
+
+    deck_id_set = set(deck_card_ids)
+    combined_ids = list(deck_card_ids) + [cid for cid in other_card_ids[:2000] if cid not in deck_id_set]
+
+    cards_info: list[dict[str, Any]] = []
+    for i in range(0, len(combined_ids), 250):
+        batch = combined_ids[i:i + 250]
+        try:
+            chunk = anki_invoke("cardsInfo", {"cards": batch}, url=url, timeout=10.0) or []
+            cards_info.extend(c for c in chunk if isinstance(c, dict))
+        except Exception:
+            continue
+
+    # Fetch review logs for cards that have been reviewed at least once (capped for speed)
+    reviewed_cards = [c for c in cards_info if int(c.get("reps") or 0) > 0]
+    reviewed_cards.sort(
+        key=lambda c: (0 if int(c.get("cardId") or 0) in deck_id_set else 1, -int(c.get("mod") or 0))
+    )
+    rev_target_ids = [int(c["cardId"]) for c in reviewed_cards[:800] if c.get("cardId")]
+
+    reviews_by_card: dict[int, list[dict[str, Any]]] = {}
+    for i in range(0, len(rev_target_ids), 150):
+        batch = rev_target_ids[i:i + 150]
+        try:
+            res = anki_invoke("getReviewsOfCards", {"cards": batch}, url=url, timeout=12.0) or {}
+            if isinstance(res, dict):
+                for cid_s, rlist in res.items():
+                    if isinstance(rlist, list):
+                        try:
+                            reviews_by_card[int(cid_s)] = rlist
+                        except ValueError:
+                            pass
+        except Exception:
+            break
+
+    now_ms = int(time.time() * 1000)
+    cutoff_7d_ms = now_ms - 7 * 86400 * 1000
+    cutoff_30d_ms = now_ms - 30 * 86400 * 1000
+
+    def empty_scope_acc() -> dict[str, Any]:
+        return {
+            "total_cards": 0,
+            "due_now": 0,
+            "stages": {"mature": 0, "young": 0, "learning": 0, "new": 0, "suspended": 0, "buried": 0},
+            "total_reps": 0,
+            "total_lapses": 0,
+            "ivl_sum": 0,
+            "ivl_count": 0,
+            "ease_sum": 0.0,
+            "ease_count": 0,
+            "rev_7d_ok": 0,
+            "rev_7d_total": 0,
+            "rev_30d_ok": 0,
+            "rev_30d_total": 0,
+            "true_30d_ok": 0,
+            "true_30d_total": 0,
+            "rev_all_ok": 0,
+            "rev_all_total": 0,
+            "ratings_30d": {"again": 0, "hard": 0, "good": 0, "easy": 0},
+            "time_30d_ms": 0,
+            "time_total_ms": 0,
+            "time_reviews": 0,
+            "reviews_by_day": {},
+            "decks": {},
+        }
+
+    scope_acc = {"all": empty_scope_acc(), "deck": empty_scope_acc()}
+    words_map: dict[str, dict[str, Any]] = {}
+
+    for c in cards_info:
+        cid = int(c.get("cardId") or 0)
+        in_deck = cid in deck_id_set
+        stage = classify_anki_card_stage(c)
+        ivl = max(0, int(c.get("interval") or 0))
+        reps = max(0, int(c.get("reps") or 0))
+        lapses = max(0, int(c.get("lapses") or 0))
+        factor = int(c.get("factor") or 0)
+        deck_name = str(c.get("deckName") or "")
+        is_due = (cid in due_deck_ids) if in_deck else (cid in due_all_ids)
+
+        rev_list = reviews_by_card.get(cid) or []
+        card_ok = 0
+        card_tot = 0
+        card_time_ms = 0
+        card_last_ms = 0
+
+        for r in rev_list:
+            if not isinstance(r, dict):
+                continue
+            rid = int(r.get("id") or 0)
+            ease_btn = int(r.get("ease") or 0)
+            rtype = int(r.get("type") or 0)
+            dur_ms = min(60000, max(0, int(r.get("time") or 0)))
+            if rid > card_last_ms:
+                card_last_ms = rid
+            if ease_btn in (1, 2, 3, 4):
+                card_tot += 1
+                if ease_btn >= 2:
+                    card_ok += 1
+                card_time_ms += dur_ms
+
+        targets = ("all", "deck") if in_deck else ("all",)
+        for sc in targets:
+            acc = scope_acc[sc]
+            acc["total_cards"] += 1
+            acc["stages"][stage] = acc["stages"].get(stage, 0) + 1
+            if is_due:
+                acc["due_now"] += 1
+            acc["total_reps"] += reps
+            acc["total_lapses"] += lapses
+            if ivl > 0 and stage in ("young", "mature"):
+                acc["ivl_sum"] += ivl
+                acc["ivl_count"] += 1
+            if factor > 0:
+                acc["ease_sum"] += factor / 1000.0
+                acc["ease_count"] += 1
+            if deck_name:
+                acc["decks"][deck_name] = acc["decks"].get(deck_name, 0) + 1
+
+            for r in rev_list:
+                if not isinstance(r, dict):
+                    continue
+                rid = int(r.get("id") or 0)
+                ease_btn = int(r.get("ease") or 0)
+                rtype = int(r.get("type") or 0)
+                dur_ms = min(60000, max(0, int(r.get("time") or 0)))
+                if ease_btn not in (1, 2, 3, 4):
+                    continue
+                ok = 1 if ease_btn >= 2 else 0
+                acc["rev_all_total"] += 1
+                acc["rev_all_ok"] += ok
+                acc["time_total_ms"] += dur_ms
+                acc["time_reviews"] += 1
+                if rid >= cutoff_7d_ms:
+                    acc["rev_7d_total"] += 1
+                    acc["rev_7d_ok"] += ok
+                if rid >= cutoff_30d_ms:
+                    acc["rev_30d_total"] += 1
+                    acc["rev_30d_ok"] += ok
+                    acc["time_30d_ms"] += dur_ms
+                    if rtype == 1:
+                        acc["true_30d_total"] += 1
+                        acc["true_30d_ok"] += ok
+                    key_map = {1: "again", 2: "hard", 3: "good", 4: "easy"}
+                    acc["ratings_30d"][key_map[ease_btn]] += 1
+                if rid > 0:
+                    try:
+                        dstr = dt.datetime.fromtimestamp(rid / 1000.0).date().isoformat()
+                        acc["reviews_by_day"][dstr] = acc["reviews_by_day"].get(dstr, 0) + 1
+                    except Exception:
+                        pass
+
+        extracted = extract_cjk_word_from_card(c)
+        if not extracted:
+            continue
+        hz = extracted["hanzi"]
+        last_rev_date = ""
+        if card_last_ms > 0:
+            try:
+                last_rev_date = dt.datetime.fromtimestamp(card_last_ms / 1000.0).date().isoformat()
+            except Exception:
+                pass
+
+        existing = words_map.get(hz)
+        if not existing:
+            words_map[hz] = {
+                "hanzi": hz,
+                "pinyin": extracted["pinyin"],
+                "meaning": extracted["meaning"],
+                "decks": [deck_name] if deck_name else [],
+                "in_chinese365_deck": in_deck,
+                "stage": stage,
+                "interval": ivl,
+                "ease": round(factor / 1000.0, 2) if factor > 0 else None,
+                "reps": reps,
+                "lapses": lapses,
+                "due": is_due,
+                "rev_ok": card_ok,
+                "rev_total": card_tot,
+                "time_ms": card_time_ms,
+                "last_reviewed": last_rev_date,
+            }
+        else:
+            if not existing["pinyin"] and extracted["pinyin"]:
+                existing["pinyin"] = extracted["pinyin"]
+            if not existing["meaning"] and extracted["meaning"]:
+                existing["meaning"] = extracted["meaning"]
+            if deck_name and deck_name not in existing["decks"]:
+                existing["decks"].append(deck_name)
+            existing["in_chinese365_deck"] = existing["in_chinese365_deck"] or in_deck
+            if STAGE_PRIORITY.get(stage, -1) > STAGE_PRIORITY.get(existing["stage"], -1):
+                existing["stage"] = stage
+            existing["interval"] = max(existing["interval"], ivl)
+            if factor > 0:
+                ef = round(factor / 1000.0, 2)
+                existing["ease"] = ef if existing["ease"] is None else min(existing["ease"], ef)
+            existing["reps"] += reps
+            existing["lapses"] += lapses
+            existing["due"] = existing["due"] or is_due
+            existing["rev_ok"] += card_ok
+            existing["rev_total"] += card_tot
+            existing["time_ms"] += card_time_ms
+            if last_rev_date and last_rev_date > existing["last_reviewed"]:
+                existing["last_reviewed"] = last_rev_date
+
+    # Finalize per-word retention & avg time
+    for entry in words_map.values():
+        if entry["rev_total"] > 0:
+            entry["retention"] = round((entry["rev_ok"] / entry["rev_total"]) * 100.0, 1)
+            entry["avg_time_sec"] = round((entry["time_ms"] / entry["rev_total"]) / 1000.0, 1)
+        elif entry["reps"] > 0:
+            est = max(0.0, (entry["reps"] - entry["lapses"]) / entry["reps"]) * 100.0
+            entry["retention"] = round(est, 1)
+            entry["avg_time_sec"] = None
+        else:
+            entry["retention"] = None
+            entry["avg_time_sec"] = None
+
+    def finalize_scope(sc: str) -> dict[str, Any]:
+        acc = scope_acc[sc]
+        sc_words = [
+            w for w in words_map.values()
+            if sc == "all" or w["in_chinese365_deck"]
+        ]
+        chars: set[str] = set()
+        for w in sc_words:
+            for chunk in CJK_RE.findall(w["hanzi"]):
+                chars.update(chunk)
+        leeches = sum(
+            1 for w in sc_words
+            if w["lapses"] >= 2 or (w["retention"] is not None and w["retention"] < 75.0 and w["reps"] >= 3)
+        )
+        ret_7d = round((acc["rev_7d_ok"] / acc["rev_7d_total"]) * 100.0, 1) if acc["rev_7d_total"] else None
+        ret_30d = round((acc["rev_30d_ok"] / acc["rev_30d_total"]) * 100.0, 1) if acc["rev_30d_total"] else None
+        true_30d = round((acc["true_30d_ok"] / acc["true_30d_total"]) * 100.0, 1) if acc["true_30d_total"] else ret_30d
+        ret_all = round((acc["rev_all_ok"] / acc["rev_all_total"]) * 100.0, 1) if acc["rev_all_total"] else None
+        if ret_all is None and acc["total_reps"] > 0:
+            ret_all = round(max(0.0, (acc["total_reps"] - acc["total_lapses"]) / acc["total_reps"]) * 100.0, 1)
+
+        return {
+            "total_cards": acc["total_cards"],
+            "unique_words": len(sc_words),
+            "unique_hanzi": len(chars),
+            "due_now": acc["due_now"],
+            "stages": acc["stages"],
+            "total_reps": acc["total_reps"],
+            "total_lapses": acc["total_lapses"],
+            "leech_count": leeches,
+            "avg_interval_days": round(acc["ivl_sum"] / acc["ivl_count"], 1) if acc["ivl_count"] else 0.0,
+            "avg_ease": round(acc["ease_sum"] / acc["ease_count"], 2) if acc["ease_count"] else None,
+            "retention_7d": ret_7d,
+            "retention_30d": ret_30d,
+            "true_retention_30d": true_30d,
+            "retention_all": ret_all,
+            "reviews_30d": acc["rev_30d_total"],
+            "reviews_7d": acc["rev_7d_total"],
+            "ratings_30d": acc["ratings_30d"],
+            "study_time_30d_min": round(acc["time_30d_ms"] / 60000.0, 1),
+            "study_time_total_min": round(acc["time_total_ms"] / 60000.0, 1),
+            "avg_sec_per_review": round((acc["time_total_ms"] / acc["time_reviews"]) / 1000.0, 1) if acc["time_reviews"] else None,
+            "reviews_by_day": acc["reviews_by_day"],
+            "decks": acc["decks"],
+        }
+
+    today = dt.date.today()
+    cutoff_7d_str = (today - dt.timedelta(days=6)).isoformat()
+    cutoff_30d_str = (today - dt.timedelta(days=29)).isoformat()
+    anki_cur_streak, anki_long_streak = compute_streaks(anki_reviews_by_day)
+
+    snapshot = {
+        "synced_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "synced_ts": time.time(),
+        "anki_url": url,
+        "deck_name": deck,
+        "reviews_today": reviews_today,
+        "collection_reviews_7d": sum(v for d, v in anki_reviews_by_day.items() if d >= cutoff_7d_str),
+        "collection_reviews_30d": sum(v for d, v in anki_reviews_by_day.items() if d >= cutoff_30d_str),
+        "anki_streak": anki_cur_streak,
+        "anki_longest_streak": anki_long_streak,
+        "anki_reviews_by_day": {
+            d: v for d, v in sorted(anki_reviews_by_day.items())
+            if d >= (today - dt.timedelta(days=180)).isoformat()
+        },
+        "scopes": {
+            "all": finalize_scope("all"),
+            "deck": finalize_scope("deck"),
+        },
+        "words": words_map,
+    }
+    write_json_atomic(STATS_CACHE_FILE, snapshot)
+    return snapshot
+
+
+def build_full_stats(scope: str = "all", force_sync: bool = False) -> dict[str, Any]:
+    if scope not in ("all", "deck"):
+        scope = "all"
+
+    state = load_state()
+    notes = load_notes()
+    word_notes = notes.get("word_notes") or {}
+    study_notes = notes.get("study_notes") or []
+
+    cache = load_stats_cache()
+    anki_live = False
+    should_sync = force_sync or cache is None or (time.time() - float(cache.get("synced_ts") or 0)) > 120
+    if should_sync:
+        fresh = sync_anki_detailed_stats()
+        if fresh is not None:
+            cache = fresh
+            anki_live = True
+    else:
+        anki_live = bool(probe_anki().get("connected"))
+
+    # Collect local Chinese 365 curriculum stats
+    completed_set = {int(d) for d in state.get("completed_days", [])}
+    completion_dates = state.get("completion_dates") or {}
+    generated_days: list[int] = []
+    curriculum_vocab: dict[str, dict[str, Any]] = {}
+    coverages: list[float] = []
+    month_progress: list[dict[str, Any]] = []
+
+    for phase in DEFAULT_PHASES:
+        d_start, d_end = phase["days"]
+        month_progress.append({
+            "month": phase["month"],
+            "theme": phase["theme"],
+            "cefr": phase["cefr"],
+            "total": d_end - d_start + 1,
+            "generated": 0,
+            "completed": 0,
+        })
+
+    for p in sorted(DAYS_DIR.glob("day-*.json")):
+        m = re.match(r"^day-(\d{3})\.json$", p.name)
+        if not m:
+            continue
+        dnum = int(m.group(1))
+        generated_days.append(dnum)
+        month_idx = min(11, max(0, (dnum - 1) // 30))
+        month_progress[month_idx]["generated"] += 1
+        try:
+            ddata = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if ddata.get("coverage") is not None:
+            coverages.append(float(ddata["coverage"]))
+        for w in ddata.get("vocab", []):
+            hz = str(w.get("hanzi") or "").strip()
+            if hz and hz not in curriculum_vocab:
+                curriculum_vocab[hz] = {
+                    "hanzi": hz,
+                    "pinyin": str(w.get("pinyin") or ""),
+                    "meaning": str(w.get("meaning") or ""),
+                    "day": dnum,
+                    "example_zh": str(w.get("example_zh") or ""),
+                }
+
+    for dnum in completed_set:
+        if 1 <= dnum <= 365:
+            month_idx = min(11, max(0, (dnum - 1) // 30))
+            month_progress[month_idx]["completed"] += 1
+
+    completed_by_date: dict[str, int] = {}
+    for d_str, iso_d in completion_dates.items():
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", str(iso_d)):
+            completed_by_date[str(iso_d)] = completed_by_date.get(str(iso_d), 0) + 1
+
+    # Merge Anki words + Chinese 365 words + personal word notes
+    anki_words_map = (cache or {}).get("words") or {}
+    all_hanzi: set[str] = set()
+    all_hanzi.update(curriculum_vocab.keys())
+    all_hanzi.update(word_notes.keys())
+    for hz, aw in anki_words_map.items():
+        if scope == "all" or aw.get("in_chinese365_deck"):
+            all_hanzi.add(hz)
+
+    merged_words: list[dict[str, Any]] = []
+    unique_chars: set[str] = set()
+    for hz in all_hanzi:
+        for chunk in CJK_RE.findall(hz):
+            unique_chars.update(chunk)
+        aw = anki_words_map.get(hz)
+        if aw and scope == "deck" and not aw.get("in_chinese365_deck"):
+            aw = None
+        cv = curriculum_vocab.get(hz)
+        wn = word_notes.get(hz) or {}
+        stage = aw["stage"] if aw else "not_in_anki"
+        lapses = int(aw.get("lapses") or 0) if aw else 0
+        reps = int(aw.get("reps") or 0) if aw else 0
+        retention = aw.get("retention") if aw else None
+        is_trouble = bool(
+            aw and (lapses >= 2 or (retention is not None and retention < 75.0 and reps >= 3))
+        )
+        merged_words.append({
+            "hanzi": hz,
+            "pinyin": (cv["pinyin"] if cv and cv.get("pinyin") else (aw.get("pinyin") if aw else "")) or "",
+            "meaning": (cv["meaning"] if cv and cv.get("meaning") else (aw.get("meaning") if aw else "")) or "",
+            "day": cv["day"] if cv else None,
+            "in_anki": aw is not None,
+            "in_chinese365_deck": bool(aw and aw.get("in_chinese365_deck")),
+            "decks": aw.get("decks", []) if aw else [],
+            "stage": stage,
+            "interval": int(aw.get("interval") or 0) if aw else 0,
+            "ease": aw.get("ease") if aw else None,
+            "reps": reps,
+            "lapses": lapses,
+            "retention": retention,
+            "avg_time_sec": aw.get("avg_time_sec") if aw else None,
+            "last_reviewed": aw.get("last_reviewed", "") if aw else "",
+            "due": bool(aw and aw.get("due")),
+            "is_trouble": is_trouble,
+            "note": str(wn.get("note") or ""),
+            "tags": wn.get("tags") or [],
+            "note_updated_at": str(wn.get("updated_at") or ""),
+        })
+
+    merged_words.sort(key=lambda w: (-w["lapses"], w["retention"] if w["retention"] is not None else 101.0, -w["reps"], w["hanzi"]))
+
+    scope_stats = ((cache or {}).get("scopes") or {}).get(scope) or {
+        "total_cards": 0,
+        "unique_words": 0,
+        "unique_hanzi": 0,
+        "due_now": 0,
+        "stages": {"mature": 0, "young": 0, "learning": 0, "new": 0, "suspended": 0, "buried": 0},
+        "total_reps": 0,
+        "total_lapses": 0,
+        "leech_count": 0,
+        "avg_interval_days": 0.0,
+        "avg_ease": None,
+        "retention_7d": None,
+        "retention_30d": None,
+        "true_retention_30d": None,
+        "retention_all": None,
+        "reviews_30d": 0,
+        "reviews_7d": 0,
+        "ratings_30d": {"again": 0, "hard": 0, "good": 0, "easy": 0},
+        "study_time_30d_min": 0.0,
+        "study_time_total_min": 0.0,
+        "avg_sec_per_review": None,
+        "reviews_by_day": {},
+        "decks": {},
+    }
+
+    # Build 16-week (112 days) heatmap and 14-day bar series
+    today = dt.date.today()
+    anki_col_by_day = (cache or {}).get("anki_reviews_by_day") or {}
+    zh_by_day = scope_stats.get("reviews_by_day") or {}
+    heatmap: list[dict[str, Any]] = []
+    for delta in range(111, -1, -1):
+        d = (today - dt.timedelta(days=delta)).isoformat()
+        zh_c = int(zh_by_day.get(d, 0))
+        all_c = int(anki_col_by_day.get(d, 0))
+        comp_c = int(completed_by_date.get(d, 0))
+        heatmap.append({
+            "date": d,
+            "anki_reviews": all_c,
+            "chinese_reviews": zh_c,
+            "count": zh_c if zh_c > 0 else all_c,
+            "completed_days": comp_c,
+        })
+
+    trend_14d = heatmap[-14:]
+
+    # Pace & projected finish
+    days_done_count = len(completed_set)
+    recent_30d_completions = sum(
+        c for d_iso, c in completed_by_date.items()
+        if d_iso >= (today - dt.timedelta(days=29)).isoformat()
+    )
+    pace_per_week = round((recent_30d_completions / 30.0) * 7.0, 1) if recent_30d_completions > 0 else None
+    projected_finish = None
+    if pace_per_week and pace_per_week > 0 and days_done_count < 365:
+        rem_days = 365 - days_done_count
+        eta_days = int(round(rem_days / (pace_per_week / 7.0)))
+        projected_finish = (today + dt.timedelta(days=eta_days)).isoformat()
+
+    output_history = state.get("output_history") or []
+    leech_stories_count = len(list(LEECHES_DIR.glob("*.json")))
+
+    return {
+        "scope": scope,
+        "anki_live": anki_live,
+        "synced_at": (cache or {}).get("synced_at"),
+        "deck_name": state.get("anki_deck") or "Chinese 365",
+        "overview": {
+            "total_known_words": len(merged_words),
+            "unique_hanzi": len(unique_chars),
+            "anki_cards": scope_stats["total_cards"],
+            "anki_words": scope_stats["unique_words"],
+            "due_now": scope_stats["due_now"],
+            "stages": scope_stats["stages"],
+            "retention_7d": scope_stats["retention_7d"],
+            "retention_30d": scope_stats["retention_30d"],
+            "true_retention_30d": scope_stats["true_retention_30d"],
+            "retention_all": scope_stats["retention_all"],
+            "ratings_30d": scope_stats["ratings_30d"],
+            "reviews_today": (cache or {}).get("reviews_today", 0),
+            "reviews_7d": scope_stats["reviews_7d"] or (cache or {}).get("collection_reviews_7d", 0),
+            "reviews_30d": scope_stats["reviews_30d"] or (cache or {}).get("collection_reviews_30d", 0),
+            "total_reps": scope_stats["total_reps"],
+            "total_lapses": scope_stats["total_lapses"],
+            "leech_count": scope_stats["leech_count"],
+            "avg_interval_days": scope_stats["avg_interval_days"],
+            "avg_ease": scope_stats["avg_ease"],
+            "study_time_30d_min": scope_stats["study_time_30d_min"],
+            "study_time_total_min": scope_stats["study_time_total_min"],
+            "avg_sec_per_review": scope_stats["avg_sec_per_review"],
+            "anki_streak": (cache or {}).get("anki_streak", 0),
+            "anki_longest_streak": (cache or {}).get("anki_longest_streak", 0),
+            "days_completed": days_done_count,
+            "days_generated": len(generated_days),
+            "avg_story_coverage": round(sum(coverages) / len(coverages), 3) if coverages else None,
+            "pace_per_week": pace_per_week,
+            "projected_finish": projected_finish,
+            "leech_stories_count": leech_stories_count,
+            "output_checks_count": len(output_history),
+            "word_notes_count": len(word_notes),
+            "study_notes_count": len(study_notes),
+            "decks": scope_stats["decks"],
+        },
+        "heatmap": heatmap,
+        "trend_14d": trend_14d,
+        "months": month_progress,
+        "words": merged_words,
+        "study_notes": sorted(
+            study_notes,
+            key=lambda x: str(x.get("updated_at") or x.get("created_at") or ""),
+            reverse=True,
+        ),
+        "output_history": output_history[-10:],
+        "ai_insights": load_ai_insights(),
+    }
+
+
+def build_ai_stats_dossier(stats: dict[str, Any]) -> dict[str, Any]:
+    ov = stats["overview"]
+    words = stats["words"]
+    trouble = [
+        {
+            "hanzi": w["hanzi"],
+            "pinyin": w["pinyin"],
+            "meaning": w["meaning"],
+            "lapses": w["lapses"],
+            "reps": w["reps"],
+            "retention": w["retention"],
+            "interval": w["interval"],
+            "note": w["note"][:120],
+        }
+        for w in words
+        if w["is_trouble"] or w["lapses"] >= 1
+    ][:22]
+    mature_sample = [
+        {"hanzi": w["hanzi"], "meaning": w["meaning"], "interval": w["interval"]}
+        for w in sorted(words, key=lambda x: -x["interval"])
+        if w["stage"] == "mature"
+    ][:20]
+    noted_words = [
+        {"hanzi": w["hanzi"], "meaning": w["meaning"], "stage": w["stage"], "lapses": w["lapses"], "tags": w["tags"], "note": w["note"][:180]}
+        for w in words
+        if w["note"]
+    ][:30]
+    journal = [
+        {
+            "title": n.get("title", ""),
+            "category": n.get("category", "General"),
+            "words": n.get("words", []),
+            "body": str(n.get("body", ""))[:260],
+            "date": str(n.get("updated_at") or n.get("created_at") or "")[:10],
+        }
+        for n in stats.get("study_notes", [])[:15]
+    ]
+    recent_outputs = [
+        {
+            "day": o.get("day"),
+            "score": o.get("score"),
+            "response": str(o.get("response", ""))[:120],
+            "notes": o.get("notes", [])[:2],
+        }
+        for o in stats.get("output_history", [])[-8:]
+    ]
+    return {
+        "metrics": {
+            "scope": stats["scope"],
+            "total_known_words": ov["total_known_words"],
+            "unique_hanzi": ov["unique_hanzi"],
+            "days_completed": ov["days_completed"],
+            "days_generated": ov["days_generated"],
+            "stages": ov["stages"],
+            "retention_7d": ov["retention_7d"],
+            "retention_30d": ov["retention_30d"],
+            "true_retention_30d": ov["true_retention_30d"],
+            "ratings_30d": ov["ratings_30d"],
+            "anki_streak": ov["anki_streak"],
+            "reviews_30d": ov["reviews_30d"],
+            "study_time_30d_min": ov["study_time_30d_min"],
+            "avg_interval_days": ov["avg_interval_days"],
+            "avg_ease": ov["avg_ease"],
+            "leech_count": ov["leech_count"],
+        },
+        "struggling_words": trouble,
+        "mature_words_sample": mature_sample,
+        "personal_word_notes": noted_words,
+        "study_journal_notes": journal,
+        "recent_output_practice": recent_outputs,
+    }
+
+
 async def synthesize_tts_mp3(text: str, voice: str = "zh-CN-XiaoxiaoNeural", rate: str = "+0%") -> Path:
     ensure_dirs()
     clean_text = text.strip()
@@ -1022,6 +1860,35 @@ class SyncDayPayload(BaseModel):
     force: bool = False
 
 
+class WordNotePayload(BaseModel):
+    hanzi: str
+    note: str = ""
+    tags: list[str] = []
+
+
+class StudyNotePayload(BaseModel):
+    id: str | None = None
+    title: str
+    category: str = "General"
+    words: list[str] = []
+    body: str
+
+
+class AiInsightsPayload(BaseModel):
+    scope: str = "all"
+    focus: str = ""
+
+
+class AiAskPayload(BaseModel):
+    question: str
+    scope: str = "all"
+
+
+class WordAiNotePayload(BaseModel):
+    hanzi: str
+    save: bool = True
+
+
 @app.get("/", response_class=HTMLResponse)
 def index() -> HTMLResponse:
     html_file = STATIC_DIR / "index.html"
@@ -1074,11 +1941,14 @@ def api_get_day(day: int) -> dict[str, Any]:
 
     duplicate_words: list[str] = []
     in_anki_words: list[str] = []
+    word_meta: dict[str, dict[str, Any]] = {}
     if data:
         prior_words, _ = collect_prior_vocab(day)
         anki_prior = fetch_anki_known_words(exclude_day=day)
         anki_all = fetch_anki_known_words(exclude_day=None)
         forbidden = set(prior_words) | anki_prior
+        notes = load_notes().get("word_notes") or {}
+        cached_words = (load_stats_cache() or {}).get("words") or {}
         for w in data.get("vocab", []):
             hz = str(w.get("hanzi") or "").strip()
             if not hz:
@@ -1087,6 +1957,16 @@ def api_get_day(day: int) -> dict[str, Any]:
                 duplicate_words.append(hz)
             if hz in anki_all:
                 in_anki_words.append(hz)
+            aw = cached_words.get(hz) or {}
+            wn = notes.get(hz) or {}
+            word_meta[hz] = {
+                "stage": aw.get("stage", ""),
+                "interval": aw.get("interval", 0),
+                "lapses": aw.get("lapses", 0),
+                "retention": aw.get("retention"),
+                "note": str(wn.get("note") or ""),
+                "tags": wn.get("tags") or [],
+            }
 
     return {
         "day": day,
@@ -1096,6 +1976,7 @@ def api_get_day(day: int) -> dict[str, Any]:
         "lesson": data,
         "duplicate_words": duplicate_words,
         "in_anki_words": in_anki_words,
+        "word_meta": word_meta,
     }
 
 
@@ -1110,6 +1991,9 @@ def api_complete_day(day: int) -> dict[str, Any]:
     state = load_state()
     completed = sorted(set(int(d) for d in state.get("completed_days", [])) | {day})
     state["completed_days"] = completed
+    comp_dates = state.setdefault("completion_dates", {})
+    if str(day) not in comp_dates:
+        comp_dates[str(day)] = dt.date.today().isoformat()
     if day >= int(state.get("current_day", 1)) and day < 365:
         state["current_day"] = day + 1
     save_state(state)
@@ -1159,6 +2043,230 @@ def api_generate_batch(payload: BatchPayload, background_tasks: BackgroundTasks)
 def api_cancel_batch() -> dict[str, Any]:
     BATCH_JOB["cancel"] = True
     return {"ok": True}
+
+
+@app.get("/api/stats")
+def api_get_stats(
+    scope: str = Query("all"),
+    sync: bool = Query(False),
+) -> dict[str, Any]:
+    return build_full_stats(scope=scope, force_sync=sync)
+
+
+@app.post("/api/stats/sync")
+def api_sync_stats(scope: str = Query("all")) -> dict[str, Any]:
+    stats = build_full_stats(scope=scope, force_sync=True)
+    return {"ok": True, "stats": stats}
+
+
+@app.get("/api/notes")
+def api_get_notes() -> dict[str, Any]:
+    return load_notes()
+
+
+@app.post("/api/notes/word")
+def api_save_word_note(payload: WordNotePayload) -> dict[str, Any]:
+    hz = payload.hanzi.strip()
+    if not hz:
+        raise HTTPException(status_code=400, detail="Hanzi word is required.")
+    notes = load_notes()
+    clean_note = payload.note.strip()
+    clean_tags = [t.strip() for t in payload.tags if t and t.strip()][:8]
+    if not clean_note and not clean_tags:
+        notes["word_notes"].pop(hz, None)
+    else:
+        notes["word_notes"][hz] = {
+            "note": clean_note,
+            "tags": clean_tags,
+            "updated_at": dt.datetime.now().isoformat(timespec="seconds"),
+        }
+    save_notes(notes)
+    return {"ok": True, "hanzi": hz, "entry": notes["word_notes"].get(hz)}
+
+
+@app.post("/api/notes/word/ai-generate")
+def api_generate_word_ai_note(payload: WordAiNotePayload) -> dict[str, Any]:
+    hz = payload.hanzi.strip()
+    if not hz:
+        raise HTTPException(status_code=400, detail="Hanzi word is required.")
+
+    stats = build_full_stats(scope="all", force_sync=False)
+    word_entry = next((w for w in stats["words"] if w["hanzi"] == hz), None)
+    system_inst = (
+        "You are a sharp Mandarin memory coach. Write ultra-concise, practical word notes "
+        "(character logic/mnemonic, tone trap or look-alike confusion pair, and 1 crisp spoken chunk). "
+        "Return strict JSON only."
+    )
+    prompt = f"""Create a high-impact personal study note for the Mandarin word: {hz}
+Known context from learner's Anki & Chinese 365 stats:
+{json.dumps(word_entry or {"hanzi": hz}, ensure_ascii=False)}
+
+Return ONLY valid JSON:
+{{
+  "note": "2-3 tight sentences (max 240 chars): vivid component/meaning hook + look-alike or tone pitfall + short natural usage chunk.",
+  "tags": ["1-3 short lowercase tags like tone-trap, radical, false-friend, grammar, core"]
+}}
+"""
+    parsed, used_model = call_gemini_json(prompt, system_instruction=system_inst, temperature=0.55)
+    note_text = str(parsed.get("note") or "").strip()
+    tags = [str(t).strip() for t in (parsed.get("tags") or []) if str(t).strip()][:5]
+
+    if payload.save and note_text:
+        notes = load_notes()
+        existing = notes["word_notes"].get(hz) or {}
+        merged_tags = sorted(set(existing.get("tags") or []) | set(tags))[:8]
+        notes["word_notes"][hz] = {
+            "note": note_text,
+            "tags": merged_tags,
+            "updated_at": dt.datetime.now().isoformat(timespec="seconds"),
+        }
+        save_notes(notes)
+        tags = merged_tags
+
+    return {"ok": True, "hanzi": hz, "note": note_text, "tags": tags, "model": used_model}
+
+
+@app.post("/api/notes/study")
+def api_save_study_note(payload: StudyNotePayload) -> dict[str, Any]:
+    title = payload.title.strip()
+    body = payload.body.strip()
+    if not title or not body:
+        raise HTTPException(status_code=400, detail="Title and note body are required.")
+
+    notes = load_notes()
+    now_iso = dt.datetime.now().isoformat(timespec="seconds")
+    words = [w.strip() for w in payload.words if w and w.strip()][:15]
+    category = (payload.category or "General").strip()[:32]
+
+    if payload.id:
+        for item in notes["study_notes"]:
+            if item.get("id") == payload.id:
+                item.update({
+                    "title": title,
+                    "category": category,
+                    "words": words,
+                    "body": body,
+                    "updated_at": now_iso,
+                })
+                save_notes(notes)
+                return {"ok": True, "note": item}
+
+    new_item = {
+        "id": uuid.uuid4().hex[:10],
+        "title": title,
+        "category": category,
+        "words": words,
+        "body": body,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+    }
+    notes["study_notes"].append(new_item)
+    save_notes(notes)
+    return {"ok": True, "note": new_item}
+
+
+@app.delete("/api/notes/study/{note_id}")
+def api_delete_study_note(note_id: str) -> dict[str, Any]:
+    notes = load_notes()
+    before = len(notes["study_notes"])
+    notes["study_notes"] = [n for n in notes["study_notes"] if n.get("id") != note_id]
+    if len(notes["study_notes"]) == before:
+        raise HTTPException(status_code=404, detail="Study note not found.")
+    save_notes(notes)
+    return {"ok": True}
+
+
+@app.post("/api/stats/ai-insights")
+def api_stats_ai_insights(payload: AiInsightsPayload) -> dict[str, Any]:
+    stats = build_full_stats(scope=payload.scope, force_sync=False)
+    dossier = build_ai_stats_dossier(stats)
+    focus_line = f"Extra focus requested by learner: {payload.focus.strip()}" if payload.focus.strip() else ""
+
+    system_inst = (
+        "You are a data-driven Mandarin learning coach analyzing a learner's real Anki SRS statistics, "
+        "vocabulary mastery, struggling leeches, and personal study/word notes. "
+        "Be specific, reference actual Chinese words and notes from the data, avoid generic platitudes, "
+        "and return strict JSON only."
+    )
+    prompt = f"""Analyze this learner's Chinese 365 + Anki data and personal notes:
+{json.dumps(dossier, ensure_ascii=False)}
+{focus_line}
+
+Return ONLY valid JSON matching this schema:
+{{
+  "headline": "Sharp 1-sentence diagnosis referencing real numbers/patterns",
+  "cefr_estimate": "e.g. Pre-A1 -> A1 (solid foundation, ~180 active words)",
+  "strengths": ["2-3 concrete wins backed by their actual stats/words"],
+  "bottlenecks": ["2-3 specific patterns hurting retention or speed, citing actual words or notes"],
+  "word_clusters": [
+    {{
+      "title": "Short cluster name (e.g. Look-alike verbs / Tone 3-2 pairs / Time words)",
+      "words": ["词1", "词2"],
+      "pattern": "Why these specific words are tripping them up or belong together",
+      "memory_hook": "Crisp 1-sentence mnemonic or contrast trick"
+    }}
+  ],
+  "note_synthesis": "2-4 sentences synthesizing the learner's own word notes and study journal entries (or advising what to start noting if notes are sparse).",
+  "action_plan": [
+    "Concrete action 1 for the next 7 days",
+    "Concrete action 2",
+    "Concrete action 3"
+  ],
+  "suggested_notes": [
+    {{
+      "hanzi": "词",
+      "note": "Short high-value mnemonic/contrast note for a top struggling word",
+      "tags": ["leech", "tone-trap"]
+    }}
+  ]
+}}
+"""
+    parsed, used_model = call_gemini_json(prompt, system_instruction=system_inst, temperature=0.55)
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=502, detail="Gemini returned an invalid insights payload.")
+    parsed["model"] = used_model
+    parsed["scope"] = stats["scope"]
+    parsed["generated_at"] = dt.datetime.now().isoformat(timespec="seconds")
+    write_json_atomic(AI_INSIGHTS_FILE, parsed)
+    write_ai_insights_markdown(parsed)
+    return {"ok": True, "insights": parsed}
+
+
+@app.post("/api/stats/ai-ask")
+def api_stats_ai_ask(payload: AiAskPayload) -> dict[str, Any]:
+    question = payload.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+    stats = build_full_stats(scope=payload.scope, force_sync=False)
+    dossier = build_ai_stats_dossier(stats)
+
+    system_inst = (
+        "You are an insightful Mandarin tutor answering questions grounded strictly in the learner's "
+        "real Anki statistics, word mastery data, and personal notes. Be concise, practical, and return strict JSON only."
+    )
+    prompt = f"""Learner's stats, words & notes:
+{json.dumps(dossier, ensure_ascii=False)}
+
+Learner's question:
+{question}
+
+Return ONLY valid JSON:
+{{
+  "answer": "Clear, direct, well-structured answer (use short paragraphs or bullet lines with \\n) grounded in their real stats, words, and notes.",
+  "referenced_words": [
+    {{"hanzi": "词", "pinyin": "cí", "meaning": "word", "status": "e.g. 3 lapses / mature / in notes"}}
+  ],
+  "follow_up_tip": "Optional 1-sentence next step",
+  "suggested_study_note": {{
+    "title": "Short title if worth saving as a study note (or empty string if not needed)",
+    "category": "Grammar | Tone | Vocabulary | Immersion | General",
+    "words": ["词1"],
+    "body": "Concise summary worth saving to their notes (or empty string)"
+  }}
+}}
+"""
+    parsed, used_model = call_gemini_json(prompt, system_instruction=system_inst, temperature=0.55)
+    return {"ok": True, "reply": parsed, "model": used_model}
 
 
 @app.get("/api/anki/leeches")
@@ -1378,6 +2486,18 @@ Give crisp, practical feedback in JSON:
 }}
 """
     parsed, used_model = call_gemini_json(prompt, system_instruction=system_inst, temperature=0.4)
+    state = load_state()
+    hist = state.setdefault("output_history", [])
+    hist.append({
+        "day": payload.day,
+        "date": dt.date.today().isoformat(),
+        "score": str(parsed.get("score") or ""),
+        "response": payload.response.strip()[:280],
+        "corrected_zh": str(parsed.get("corrected_zh") or "")[:280],
+        "notes": [str(n)[:160] for n in (parsed.get("notes") or [])][:3],
+    })
+    state["output_history"] = hist[-60:]
+    save_state(state)
     return {"ok": True, "feedback": parsed, "model": used_model}
 
 

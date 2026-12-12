@@ -21,6 +21,33 @@ let
     cp ${./index.html} $out/lib/chinese365/index.html
   '';
 
+  # Keep the standard webapp extensions and site blocks, but allow YouTube for Chinese immersion
+  chinese365ChromePolicy = builtins.toJSON {
+    ExtensionInstallForcelist = [
+      "ddkjiahejlhfcafbddmgiahcphecmpfh;https://clients2.google.com/service/update2/crx" # uBlock Origin Lite
+      "hfjbmagddngcpeloejdejnfgbamkjaeg;https://clients2.google.com/service/update2/crx" # Vimium C
+    ];
+    URLBlocklist = [
+      "reddit.com"
+      "redd.it"
+      "instagram.com"
+      "tiktok.com"
+      "x.com"
+      "twitter.com"
+      "twitch.tv"
+    ];
+    IncognitoModeAvailability = 1;
+    BrowserGuestModeEnabled = false;
+    BrowserAddPersonEnabled = false;
+  };
+
+  chromePolicyDir = pkgs.runCommand "chinese365-chrome-policy" { } ''
+    mkdir -p $out
+    cat > $out/policies.json <<'EOF'
+${chinese365ChromePolicy}
+EOF
+  '';
+
   chinese365-server = pkgs.writeShellApplication {
     name = "chinese365-server";
     runtimeInputs = [
@@ -48,6 +75,7 @@ let
     name = "chinese365-app";
     runtimeInputs = [
       chinese365-server
+      pkgs.bubblewrap
       pkgs.curl
       pkgs.coreutils
     ];
@@ -81,7 +109,17 @@ let
       fi
 
       mkdir -p "$DATA_DIR"
-      ${pkgs.google-chrome}/bin/google-chrome-stable \
+
+      BWRAP_ARGS=(--die-with-parent --dev-bind / /)
+      if [ -d /etc/opt/chrome/policies/managed ]; then
+        BWRAP_ARGS+=(--ro-bind "${chromePolicyDir}" /etc/opt/chrome/policies/managed)
+      fi
+      if [ -d /etc/chromium/policies/managed ]; then
+        BWRAP_ARGS+=(--ro-bind "${chromePolicyDir}" /etc/chromium/policies/managed)
+      fi
+
+      bwrap "''${BWRAP_ARGS[@]}" \
+        ${pkgs.google-chrome}/bin/google-chrome-stable \
         --app="$URL" \
         --user-data-dir="$DATA_DIR" \
         --class="chinese365" \
