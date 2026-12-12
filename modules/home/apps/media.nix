@@ -101,6 +101,7 @@ in
   '';
 
   home.packages = with pkgs; [
+    mpv
     ytmPkg
     music-runner
     music-scratchpad

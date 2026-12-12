@@ -1,18 +1,14 @@
 { pkgs, config, ... }:
 
 let
+  nvidia = import ../../lib/nvidia.nix;
+
   nvidia-offload = pkgs.writeShellScriptBin "nvidia-offload" ''
-    unset __EGL_VENDOR_LIBRARY_FILENAMES
-    export __NV_PRIME_RENDER_OFFLOAD=1
-    export __NV_PRIME_RENDER_OFFLOAD_PROVIDER=NVIDIA-G0
-    export __GLX_VENDOR_LIBRARY_NAME=nvidia
-    export __VK_LAYER_NV_optimus=NVIDIA_only
-    export VK_LOADER_DRIVERS_SELECT='*nvidia*'
+    ${nvidia.offloadEnv}
     exec "$@"
   '';
 in
 {
-
   hardware.graphics = {
     enable = true;
     enable32Bit = true;
@@ -38,7 +34,7 @@ in
         enable = true;
         enableOffloadCmd = false; # Replaced below to unset __EGL_VENDOR_LIBRARY_FILENAMES for offloaded EGL apps
       };
-      
+
       intelBusId = "PCI:0:2:0";
       nvidiaBusId = "PCI:1:0:0";
     };

@@ -2,29 +2,6 @@
 
 let
   c = palette.colors;
-  powerSupplyPerms = pkgs.writeShellScript "power-supply-perms" ''
-    for f in \
-      /sys/class/power_supply/BAT*/charge_control_start_threshold \
-      /sys/class/power_supply/BAT*/charge_control_end_threshold \
-      /sys/class/power_supply/BAT*/charge_behaviour \
-      /sys/bus/platform/drivers/ideapad_acpi/*/conservation_mode
-    do
-      if [ -e "$f" ]; then
-        ${pkgs.coreutils}/bin/chgrp wheel "$f"
-        ${pkgs.coreutils}/bin/chmod 664 "$f"
-      fi
-    done
-
-    # Wake Waybar's power-mode watcher immediately on AC plug/unplug events
-    for pid_file in /run/user/*/waybar-watches/power.pid; do
-      if [ -r "$pid_file" ]; then
-        pid=$(${pkgs.coreutils}/bin/cat "$pid_file" 2>/dev/null || true)
-        if [ -n "$pid" ]; then
-          kill -USR1 "$pid" 2>/dev/null || true
-        fi
-      fi
-    done
-  '';
 
   cleanupGvfsMounts = pkgs.writeShellScript "cleanup-gvfs-mounts" ''
     FUSERMOUNT=""
@@ -219,6 +196,13 @@ in
 
   programs.hyprland.enable = true;
 
+  environment.sessionVariables = {
+    XDG_CURRENT_DESKTOP = "Hyprland";
+    XDG_SESSION_TYPE = "wayland";
+    XDG_SESSION_DESKTOP = "Hyprland";
+    NIXOS_OZONE_WL = "1";
+  };
+
   services.gnome.gnome-keyring.enable = true;
   security.pam.services.greetd.enableGnomeKeyring = true;
   security.pam.services.hyprlock = {};
@@ -233,12 +217,6 @@ in
   services.udev.extraHwdb = ''
     evdev:input:*
      KEYBOARD_KEY_delay=200
-  '';
-
-  # Allow wheel users to toggle battery charge thresholds/bypass and rfkill wireless state
-  services.udev.extraRules = ''
-    SUBSYSTEM=="power_supply", ACTION=="add|change", RUN+="${powerSupplyPerms}"
-    KERNEL=="rfkill", MODE="0664", GROUP="wheel", TAG+="uaccess"
   '';
 
   programs.thunar = {
@@ -272,12 +250,6 @@ in
   services.printing = {
     enable = true;
     drivers = [ pkgs.hplipWithPlugin ];
-  };
-
-  services.avahi = {
-    enable = true;
-    nssmdns4 = true;
-    openFirewall = true;
   };
 
   environment.systemPackages = with pkgs; [

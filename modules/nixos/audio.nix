@@ -27,6 +27,11 @@
     };
   };
 
+  # Allow wheel users to toggle Bluetooth/wireless rfkill state
+  services.udev.extraRules = ''
+    KERNEL=="rfkill", MODE="0664", GROUP="wheel", TAG+="uaccess"
+  '';
+
   environment.systemPackages = with pkgs; [
     pavucontrol
     bluez

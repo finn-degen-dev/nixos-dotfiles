@@ -1,4 +1,5 @@
 { config, pkgs, lib, palette, ... }:
+
 let
   dotfiles = config.boredvoidater.dotfilesPath;
 
@@ -16,9 +17,23 @@ let
     done
     exec systemctl suspend
   '';
+
+  captive-portal-open = pkgs.writeShellScriptBin "captive-portal-open" ''
+    PORTAL_URL="''${1:-http://detectportal.firefox.com/canonical.html}"
+    TMP_DIR="$(${pkgs.coreutils}/bin/mktemp -d "''${XDG_RUNTIME_DIR:-/tmp}/captive-portal.XXXXXX")"
+    trap '${pkgs.coreutils}/bin/rm -rf "$TMP_DIR"' EXIT
+    ${pkgs.google-chrome}/bin/google-chrome-stable \
+      --user-data-dir="$TMP_DIR" \
+      --class="captive-portal" \
+      --no-first-run \
+      --no-default-browser-check \
+      --no-proxy-server \
+      "$PORTAL_URL"
+  '';
 in
 {
   home.packages = with pkgs; [
+    # Compositor, bar, lock & wallpaper
     awww
     waypaper
     wl-clipboard
@@ -27,6 +42,21 @@ in
     hyprlock
     hyprsunset
     hypridle-battery-suspend
+
+    # Desktop & Wayland utilities (keybinds, Waybar & Vicinae scripts)
+    brightnessctl
+    wireplumber
+    pamixer
+    bluetui
+    grim
+    slurp
+    wf-recorder
+    wl-clicker
+    zbar
+    tesseract
+    hyprpicker
+    zenity
+    captive-portal-open
   ];
 
   # Seed a writable waypaper config so waypaper can persist selections and sync to ReGreet

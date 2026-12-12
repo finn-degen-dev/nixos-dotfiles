@@ -1,8 +1,0 @@
-{ pkgs, ... }:
-
-{
-  home.sessionVariables = {
-    QML2_IMPORT_PATH = "${pkgs.qt5.qtdeclarative}/lib/qt-5.15/qml:${pkgs.qt6.qtdeclarative}/lib/qt-6/qml";
-    QT_PLUGIN_PATH = "${pkgs.qt5.qtbase}/lib/qt-5.15/plugins:${pkgs.qt6.qtbase}/lib/qt-6/plugins";
-  };
-}

@@ -1,7 +1,6 @@
 { config, pkgs, lib, ... }:
 
 let
-
   my-dotnet = with pkgs.dotnetCorePackages; combinePackages [ sdk_8_0 sdk_9_0 sdk_10_0 ];
 
   unity-fhs = pkgs.buildFHSEnv {
@@ -217,11 +216,9 @@ EOF
     '';
   };
 
-
   unity-neovim-wrapper = pkgs.writeShellScriptBin "code" ''
     PROJECT_PATH="$1"
-    
-    
+
     if [ "$2" = "-g" ]; then
       FILE_ARG=$3
       FILE_PATH=$(echo "$FILE_ARG" | cut -d':' -f1)
@@ -253,7 +250,7 @@ EOF
   });
 in
 {
-  home.packages = with pkgs;[
+  home.packages = with pkgs; [
     my-unityhub
     unity-fhs
     unity-cli-wrapper
@@ -264,7 +261,6 @@ in
     android-tools
     p7zip
     git-lfs
-
     unity-neovim-wrapper
     steam-test-run
   ];

@@ -1,6 +1,8 @@
 { pkgs, lib, ... }:
 
 let
+  nvidia = import ../../../lib/nvidia.nix;
+
   # Reference google-chrome-stable directly instead of adding pkgs.google-chrome to
   # home.packages so Chrome itself stays hidden from $PATH and application launchers.
   mkChromeWebApp = { execName, url, extraFlags ? [ ], nvidiaOffload ? false }:
@@ -11,15 +13,7 @@ let
     pkgs.writeShellScriptBin execName ''
       DATA_DIR="$HOME/.local/share/webapps/${execName}"
       mkdir -p "$DATA_DIR"
-      ${lib.optionalString nvidiaOffload ''
-        unset __EGL_VENDOR_LIBRARY_FILENAMES
-        export __NV_PRIME_RENDER_OFFLOAD=1
-        export __NV_PRIME_RENDER_OFFLOAD_PROVIDER=NVIDIA-G0
-        export __GLX_VENDOR_LIBRARY_NAME=nvidia
-        export __VK_LAYER_NV_optimus=NVIDIA_only
-        export VK_LOADER_DRIVERS_SELECT='*nvidia*'
-        export LD_LIBRARY_PATH="/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-      ''}
+      ${lib.optionalString nvidiaOffload nvidia.offloadEnv}
       TARGET_URL="${url}"
       for arg in "$@"; do
         case "$arg" in

@@ -201,7 +201,7 @@ sys.exit(0)
       ENV_FILE="$HOME/.fcc/.env"
     fi
 
-    exec ${pkgs.python3}/bin/python3 ${./omniroute/sync_keys.py} "$ENV_FILE" "$OMNIROUTE_DIR" --port "$OMNIROUTE_PORT" "$@"
+    exec ${pkgs.python3}/bin/python3 ${./sync_keys.py} "$ENV_FILE" "$OMNIROUTE_DIR" --port "$OMNIROUTE_PORT" "$@"
   '';
 
   omniroute-best-setup = pkgs.writeShellScriptBin "omniroute-best-setup" ''
@@ -212,7 +212,7 @@ sys.exit(0)
 
     "${omniroute-sync-keys}/bin/omniroute-sync-keys" --if-changed || true
 
-    exec ${pkgs.python3}/bin/python3 ${./omniroute/best_setup.py} --port "$OMNIROUTE_PORT" "$@"
+    exec ${pkgs.python3}/bin/python3 ${./best_setup.py} --port "$OMNIROUTE_PORT" "$@"
   '';
 
   claude-omni = pkgs.writeShellScriptBin "claude-omni" ''

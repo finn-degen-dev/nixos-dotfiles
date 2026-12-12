@@ -1,4 +1,4 @@
-{ pkgs, lib, ... }:
+{ pkgs, ... }:
 
 let
   version = "2.5.0";
@@ -90,24 +90,19 @@ let
     cp ${orbis-pub-trp} $out/orbis-pub-trp.exe
     chmod +x $out/*.exe
   '';
-
 in
 {
-  # Create a Wine-based package for pkgRipper
-  home.packages = with pkgs; [
+  home.packages = [
     (pkgs.writeShellScriptBin "pkgripper" ''
-      #!/bin/sh
       export WINEPREFIX="$HOME/.wine-pkgripper"
       export WINEDEBUG=-all
       # Prevent Wine from generating Uninstall / menu .desktop entries
       export WINEDLLOVERRIDES="winemenubuilder.exe=d"
       export PATH="${pkgs.wine}/bin:${pkgs.winetricks}/bin:$PATH"
 
-      # Create wine prefix if it doesn't exist
       if [ ! -d "$WINEPREFIX" ]; then
         echo "Creating Wine prefix for pkgRipper..."
         wineboot -i
-        # Install .NET Framework 4.8 which is commonly needed for VB.NET apps
         winetricks -q dotnet48 corefonts 2>/dev/null || true
       fi
 
@@ -120,7 +115,6 @@ in
         printf '%s\n' "${version}" > "$PKGRIPPER_DIR/.version"
       fi
 
-      # Run pkgRipper from writable directory
       cd "$PKGRIPPER_DIR"
       exec wine PkgRipper.exe "$@"
     '')

@@ -1,20 +1,11 @@
-{ config, pkgs, meta, ... }:
+{ meta, ... }:
 
 {
-  imports =
-    [
-      ./hardware-configuration.nix
-      ./modules/nixos/core.nix
-      ./modules/nixos/gpu.nix
-      ./modules/nixos/eac.nix
-      ./modules/nixos/desktop.nix
-      ./modules/nixos/audio.nix
-      ./modules/nixos/flatpak.nix
-      ./modules/nixos/storage.nix
-      ./modules/nixos/ios.nix
-    ];
+  imports = [
+    ./hardware-configuration.nix
+    ./modules/nixos
+  ];
 
   networking.hostName = meta.hostname;
-
   system.stateVersion = meta.stateVersion;
 }

@@ -103,7 +103,6 @@
 
           modules = [
             ./configuration.nix
-            ./modules/nixos/security.nix
             lanzaboote.nixosModules.lanzaboote
             eacnix.nixosModules.default
             home-manager.nixosModules.home-manager

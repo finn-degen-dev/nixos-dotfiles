@@ -4,6 +4,12 @@ let
   c = palette.colors;
 in
 {
+  home.packages = with pkgs; [
+    gsettings-desktop-schemas
+    glib
+    qt5.qtwayland
+  ];
+
   home.pointerCursor = {
     enable = true;
     gtk.enable = true;
@@ -206,5 +212,7 @@ in
     CURSOR_SIZE = toString palette.theme.cursorSize;
     GTK2_RC_FILES = lib.mkForce "${pkgs.matcha-gtk-theme}/share/themes/${palette.theme.gtk}/gtk-2.0/gtkrc";
     GTK_USE_PORTAL = "1";
+    QML2_IMPORT_PATH = "${pkgs.qt5.qtdeclarative}/lib/qt-5.15/qml:${pkgs.qt6.qtdeclarative}/lib/qt-6/qml";
+    QT_PLUGIN_PATH = "${pkgs.qt5.qtbase}/lib/qt-5.15/plugins:${pkgs.qt6.qtbase}/lib/qt-6/plugins";
   };
 }

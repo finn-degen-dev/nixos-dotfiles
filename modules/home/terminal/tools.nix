@@ -36,6 +36,9 @@
   home.packages = with pkgs; [
     ripgrep
     fd
+    jq
+    python3
+    repomix
     antigravity-cli
   ];
 }

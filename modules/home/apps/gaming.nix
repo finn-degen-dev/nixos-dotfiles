@@ -7,7 +7,12 @@ let
   } (builtins.readFile ./kbm2pad.py);
 in
 {
-  home.packages = [
+  home.packages = with pkgs; [
+    heroic
+    prismlauncher
+    jdk17
+    chiaki-ng
+    steamcmd
     kbm2pad
   ];
 }
