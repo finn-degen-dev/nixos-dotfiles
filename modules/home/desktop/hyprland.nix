@@ -50,6 +50,7 @@ in
     bluetui
     grim
     slurp
+    satty
     wf-recorder
     wl-clicker
     zbar

@@ -155,6 +155,13 @@ hl.window_rule({
 })
 
 hl.window_rule({
+	name = "satty",
+	match = { class = "^(com\\.gabm\\.satty)$" },
+	float = true,
+	center = true,
+})
+
+hl.window_rule({
 	name = "ultrastar-rules",
 	match = { title = "^(UltraStar.*)$" },
 	float = true,
@@ -203,6 +210,12 @@ hl.bind(mainMod .. " + V", hl.dsp.exec_cmd("vicinae deeplink vicinae://launch/cl
 hl.bind(mainMod .. " + C", hl.dsp.exec_cmd("hyprpicker -a"))
 hl.bind("Print", hl.dsp.exec_cmd("grim - | wl-copy"))
 hl.bind(mainMod .. " + S", hl.dsp.exec_cmd('grim -g "$(slurp)" - | wl-copy'))
+hl.bind(
+	mainMod .. " + ALT + S",
+	hl.dsp.exec_cmd(
+		[[sh -c 'REGION=$(slurp 2>/dev/null) && [ -n "$REGION" ] && mkdir -p "$HOME/Pictures/Screenshots" && grim -g "$REGION" - | satty --filename - --output-filename "$HOME/Pictures/Screenshots/screenshot-$(date +%Y-%m-%d_%H-%M-%S).png" --copy-command wl-copy --actions-on-enter save-to-clipboard --early-exit']]
+	)
+)
 hl.bind(mainMod .. " + SHIFT + S", hl.dsp.exec_cmd("bash ~/.config/vicinae/scripts/qr-scanner.sh"))
 hl.bind(mainMod .. " + SHIFT + T", hl.dsp.exec_cmd("bash ~/.config/vicinae/scripts/ocr.sh"))
 hl.bind(mainMod .. " + SHIFT + A", hl.dsp.exec_cmd("wl-clicker toggle"))
