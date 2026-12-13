@@ -13,6 +13,7 @@ in
     jdk17
     chiaki-ng
     steamcmd
+    butler
     kbm2pad
   ];
 }
