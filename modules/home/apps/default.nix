@@ -11,7 +11,7 @@
     ./gaming.nix
     ./pkgripper
     ./flatpak-auto-update.nix
-    ./employment-tracker.nix
+    ./employment-mail
     ./yt-radar.nix
     ./paisa.nix
     ./omniroute
