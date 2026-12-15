@@ -33,9 +33,6 @@
             "moe.karaokes.mugen": {
                "alias": "karaoke"
             },
-            "nomie": {
-               "alias": "health"
-            },
             "paisa": {
                "alias": "finance"
             },
