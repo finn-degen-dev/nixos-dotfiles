@@ -14,6 +14,7 @@
       "org.jdownloader.JDownloader"
       "moe.karaokes.mugen"
       "com.boxy_svg.BoxySVG"
+      "org.rayforge.rayforge"
       "info.portfolio_performance.PortfolioPerformance"
     ];
 
