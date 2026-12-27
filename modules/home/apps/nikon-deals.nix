@@ -63,11 +63,11 @@ in
   };
 
   systemd.user.timers.nikon-deals-fast = {
-    Unit.Description = "Run free EU Nikon 1 classifieds sweep every 2 hours";
+    Unit.Description = "Run free EU Nikon 1 classifieds sweep every 15 minutes";
     Timer = {
-      OnCalendar = "*-*-* 00/2:10:00";
+      OnCalendar = "*-*-* *:00/15:00";
       Persistent = true;
-      RandomizedDelaySec = "3min";
+      RandomizedDelaySec = "1min";
     };
     Install.WantedBy = [ "timers.target" ];
   };
