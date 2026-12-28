@@ -61,6 +61,11 @@
         concord-tui-fixed = prev.concord-tui.overrideAttrs (old: {
           buildInputs = (old.buildInputs or [ ]) ++ [ prev.zstd ];
         });
+
+        # skia-aseprite fails to compile with Clang 23 (__builtin_ia32_vcvtph2ps256 removed)
+        skia-aseprite = prev.skia-aseprite.override {
+          clangStdenv = prev.llvmPackages_21.stdenv;
+        };
       };
 
       ciPkgs = import nixpkgs {
