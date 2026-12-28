@@ -40,7 +40,8 @@ jobs:
 
       - name: Build & Cache Custom Heavy Packages
         run: |
-          nix build .#packages.x86_64-linux.nchat-patched \
+          nix build --keep-going \
+                    .#packages.x86_64-linux.nchat-patched \
                     .#packages.x86_64-linux.concord-tui-fixed \
                     .#packages.x86_64-linux.aseprite \
                     .#packages.x86_64-linux.hplipWithPlugin \
@@ -61,4 +62,18 @@ jobs:
             git push
           else
             echo "flake.lock was already up to date."
+          fi
+
+      - name: Notify on Failure (ntfy)
+        if: failure()
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          if [ -n "$NTFY_TOPIC" ]; then
+            curl -fsS \
+              -H "Title: nixos-dotfiles CI failed" \
+              -H "Priority: high" \
+              -H "Tags: warning,nix" \
+              -d "maintenance.yml failed (run #${{ github.run_id }}). Inspect: gh run view ${{ github.run_id }} --log-failed | tail -n 100" \
+              "https://ntfy.sh/$NTFY_TOPIC"
           fi

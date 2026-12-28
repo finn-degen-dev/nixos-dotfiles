@@ -381,23 +381,6 @@ def patch_uimodel_cpp(s):
         "  }\n\n",
         "uimodel.cpp OpenAttachment",
     )
-    s = replace_exact(
-        s,
-        "      FileInfo fileInfo;\n"
-        "      fileInfo.filePath = filePath;\n"
-        "      fileInfo.fileType = FileUtil::GetMimeType(filePath);",
-        "      FileInfo fileInfo;\n"
-        "      fileInfo.filePath = filePath;\n"
-        "      fileInfo.fileType = FileUtil::GetMimeType(filePath);\n"
-        "      const std::string ext = StrUtil::ToLower(FileUtil::GetFileExt(filePath));\n"
-        '      if ((fileInfo.fileType == "application/ogg") ||\n'
-        '          ((fileInfo.fileType.empty() || (fileInfo.fileType == "application/octet-stream")) &&\n'
-        '           ((ext == ".ogg") || (ext == ".opus") || (ext == ".oga"))))\n'
-        "      {\n"
-        '        fileInfo.fileType = "audio/ogg";\n'
-        "      }",
-        "uimodel.cpp TransferFile",
-    )
     s = insert_after(
         s,
         "void UiModel::Impl::ReinitView()\n{\n  m_View->Init();\n}\n",
@@ -462,6 +445,38 @@ def patch_uimodel_cpp(s):
 
 
 edit("src/uimodel.cpp", patch_uimodel_cpp)
+
+
+def patch_wmchat_cpp(s):
+    return replace_exact(
+        s,
+        "        if (!sendMessageRequest->chatMessage.fileInfo.empty())\n"
+        "        {\n"
+        "          FileInfo fileInfo =\n"
+        "            ProtocolUtil::FileInfoFromHex(sendMessageRequest->chatMessage.fileInfo);\n"
+        "          filePath = fileInfo.filePath;\n"
+        "          fileType = FileUtil::GetMimeType(filePath);\n"
+        "        }\n",
+        "        if (!sendMessageRequest->chatMessage.fileInfo.empty())\n"
+        "        {\n"
+        "          FileInfo fileInfo =\n"
+        "            ProtocolUtil::FileInfoFromHex(sendMessageRequest->chatMessage.fileInfo);\n"
+        "          filePath = fileInfo.filePath;\n"
+        "          fileType = FileUtil::GetMimeType(filePath);\n"
+        "          const std::string ext = FileUtil::GetFileExt(filePath);\n"
+        '          if ((fileType == "application/ogg") ||\n'
+        '              ((fileType.empty() || (fileType == "application/octet-stream")) &&\n'
+        '               ((ext == ".ogg") || (ext == ".OGG") || (ext == ".opus") ||\n'
+        '                (ext == ".OPUS") || (ext == ".oga") || (ext == ".OGA"))))\n'
+        "          {\n"
+        '            fileType = "audio/ogg";\n'
+        "          }\n"
+        "        }\n",
+        "wmchat.cpp SendMessageRequest",
+    )
+
+
+edit("lib/wmchat/src/wmchat.cpp", patch_wmchat_cpp)
 
 
 def patch_upload_go(s):
