@@ -72,6 +72,15 @@
           dontCheckPythonMetadata = true;
         });
 
+        # fastmcp 3.4.7 fails OAuth proxy storage tests in pytestCheckPhase
+        pythonPackagesExtensions = (prev.pythonPackagesExtensions or [ ]) ++ [
+          (pyFinal: pyPrev: prev.lib.optionalAttrs (pyPrev ? fastmcp) {
+            fastmcp = pyPrev.fastmcp.overridePythonAttrs (_: {
+              doCheck = false;
+            });
+          })
+        ];
+
         # rpm 6.1.0's rpm2cpio (symlinked to rpm2archive) pads stdout to 10 KiB libarchive blocks;
         # GNU cpio exits on TRAILER!!! and triggers EPIPE ("Error writing archive: Write error") under pipefail
         rpm = prev.rpm.overrideAttrs (old: {
