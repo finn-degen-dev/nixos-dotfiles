@@ -253,7 +253,8 @@ in
   home.packages = with pkgs; [
     my-unityhub
     unity-fhs
-    unity-cli-wrapper
+    # Prefer our FHS-wrapped Unity CLI over the /bin/unity bundled in unityhub 4.0+
+    (lib.hiPrio unity-cli-wrapper)
     unity-new-project
     my-dotnet
     mono
