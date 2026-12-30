@@ -71,6 +71,140 @@
         waypaper = prev.waypaper.overrideAttrs (_: {
           dontCheckPythonMetadata = true;
         });
+
+        # rpm 6.1.0's rpm2cpio (symlinked to rpm2archive) pads stdout to 10 KiB libarchive blocks;
+        # GNU cpio exits on TRAILER!!! and triggers EPIPE ("Error writing archive: Write error") under pipefail
+        rpm = prev.rpm.overrideAttrs (old: {
+          postInstall = (old.postInstall or "") + ''
+            if [ -L "$out/bin/rpm2cpio" ] && [ -x "$out/bin/rpm2archive" ]; then
+              rm -f "$out/bin/rpm2cpio"
+              cat > "$TMPDIR/rpm2cpio-wrapper.c" <<'EOF'
+#include <errno.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+int main(int argc, char **argv) {
+  char exe[PATH_MAX];
+  ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+  if (len <= 0) {
+    perror("readlink");
+    return 1;
+  }
+  exe[len] = '\0';
+
+  char *slash = strrchr(exe, '/');
+  if (!slash) {
+    fprintf(stderr, "rpm2cpio: cannot determine binary directory\n");
+    return 1;
+  }
+
+  size_t dir_len = (size_t)(slash - exe);
+  char target[PATH_MAX];
+  int n = snprintf(target, sizeof(target), "%.*s/rpm2archive", (int)dir_len, exe);
+  if (n < 0 || (size_t)n >= sizeof(target)) {
+    fprintf(stderr, "rpm2cpio: path too long\n");
+    return 1;
+  }
+
+  int pfd[2];
+  if (pipe(pfd) != 0) {
+    perror("pipe");
+    return 1;
+  }
+
+  signal(SIGPIPE, SIG_IGN);
+
+  pid_t pid = fork();
+  if (pid < 0) {
+    perror("fork");
+    return 1;
+  }
+
+  if (pid == 0) {
+    if (dup2(pfd[1], STDOUT_FILENO) < 0) {
+      perror("dup2");
+      _exit(127);
+    }
+    close(pfd[0]);
+    close(pfd[1]);
+    signal(SIGPIPE, SIG_DFL);
+
+    char **child_argv = malloc((size_t)(argc + 1) * sizeof(char *));
+    if (!child_argv) {
+      _exit(127);
+    }
+    child_argv[0] = exe;
+    for (int i = 1; i < argc; i++) {
+      child_argv[i] = argv[i];
+    }
+    child_argv[argc] = NULL;
+
+    execv(target, child_argv);
+    perror("execv");
+    _exit(127);
+  }
+
+  close(pfd[1]);
+
+  char buf[65536];
+  int stdout_closed = 0;
+  int write_err = 0;
+  for (;;) {
+    ssize_t r = read(pfd[0], buf, sizeof(buf));
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      perror("read");
+      write_err = 1;
+      break;
+    }
+    if (r == 0) break;
+
+    ssize_t off = 0;
+    while (!stdout_closed && off < r) {
+      ssize_t w = write(STDOUT_FILENO, buf + off, (size_t)(r - off));
+      if (w < 0) {
+        if (errno == EINTR) continue;
+        if (errno == EPIPE) {
+          stdout_closed = 1;
+          break;
+        }
+        perror("write");
+        write_err = 1;
+        stdout_closed = 1;
+        break;
+      }
+      off += w;
+    }
+  }
+  close(pfd[0]);
+
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) {
+      perror("waitpid");
+      return 1;
+    }
+  }
+
+  if (write_err) return 1;
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+  return 1;
+}
+EOF
+              "$CC" -O2 -Wall -Wextra -o "$out/bin/rpm2cpio" "$TMPDIR/rpm2cpio-wrapper.c"
+            fi
+          '';
+        });
       };
 
       ciPkgs = import nixpkgs {
