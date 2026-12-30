@@ -66,6 +66,11 @@
         skia-aseprite = prev.skia-aseprite.override {
           clangStdenv = prev.llvmPackages_21.stdenv;
         };
+
+        # waypaper 2.8 ships stale 2.7 package metadata, tripping pythonMetadataCheckPhase
+        waypaper = prev.waypaper.overrideAttrs (_: {
+          dontCheckPythonMetadata = true;
+        });
       };
 
       ciPkgs = import nixpkgs {
