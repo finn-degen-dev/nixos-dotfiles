@@ -1,0 +1,1427 @@
+#!/usr/bin/env python3
+"""Modular Pan-European Deal Hunter Engine (zero-LLM, EU customs union only)."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote_plus, urljoin
+
+import httpx
+from bs4 import BeautifulSoup
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import (  # noqa: E402
+    HuntProfile,
+    Listing,
+    PlatformStatus,
+    XDG_CONFIG,
+    XDG_DATA,
+    clean_url,
+    extract_any_price_from_dict,
+    parse_price,
+)
+from profiles import discover_profiles, load_profile  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Secrets & Config Loader
+# ---------------------------------------------------------------------------
+
+
+def load_secrets() -> dict[str, str]:
+    secrets: dict[str, str] = {}
+
+    for env_path in (
+        XDG_CONFIG / "ntfy" / "sops.env",
+        XDG_CONFIG / "deal-hunter.env",
+        XDG_CONFIG / "nikon-deals.env",
+        Path(".env"),
+    ):
+        if env_path.is_file():
+            for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                secrets.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+    mcp_candidates = [
+        Path.home() / ".gemini/config/mcp_config.json",
+        Path.home() / ".gemini/antigravity-cli/mcp_config.json",
+        Path.home() / ".gemini/antigravity/mcp_config.json",
+        XDG_CONFIG / "antigravity/mcp_config.json",
+        XDG_CONFIG / "deals-mcp.json",
+        Path(".agents/mcp_config.json"),
+    ]
+
+    for mcp_cfg in mcp_candidates:
+        if not mcp_cfg.is_file():
+            continue
+        try:
+            data = json.loads(mcp_cfg.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+
+        servers = data.get("mcpServers", {})
+        if not isinstance(servers, dict):
+            continue
+
+        for name, cfg in servers.items():
+            if not isinstance(cfg, dict):
+                continue
+            name_low = name.lower()
+            url = str(cfg.get("serverUrl") or cfg.get("url") or cfg.get("httpUrl") or "")
+            url_low = url.lower()
+            headers = {
+                str(k).lower(): str(v)
+                for k, v in (cfg.get("headers") or {}).items()
+                if isinstance(cfg.get("headers"), dict)
+            }
+            env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+
+            if "serpapi" in name_low or "serpapi" in url_low:
+                m = re.search(r"mcp\.serpapi\.com/([^/?#]+)", url) or re.search(r"[?&]api_key=([^&#]+)", url)
+                if m and not m.group(1).startswith("YOUR_"):
+                    secrets.setdefault("SERPAPI_API_KEY", m.group(1))
+                auth = headers.get("authorization", "")
+                if auth.lower().startswith("bearer "):
+                    tok = auth.split(" ", 1)[1].strip()
+                    if tok and not tok.startswith("YOUR_"):
+                        secrets.setdefault("SERPAPI_API_KEY", tok)
+                if env.get("SERPAPI_API_KEY"):
+                    secrets.setdefault("SERPAPI_API_KEY", str(env["SERPAPI_API_KEY"]).strip())
+
+            if "apify" in name_low or "apify" in url_low:
+                auth = headers.get("authorization", "")
+                if auth.lower().startswith("bearer "):
+                    tok = auth.split(" ", 1)[1].strip()
+                    if tok and not tok.startswith("YOUR_"):
+                        secrets.setdefault("APIFY_TOKEN", tok)
+                m = re.search(r"[?&]token=([^&#]+)", url)
+                if m and not m.group(1).startswith("YOUR_"):
+                    secrets.setdefault("APIFY_TOKEN", m.group(1))
+                if env.get("APIFY_TOKEN"):
+                    secrets.setdefault("APIFY_TOKEN", str(env["APIFY_TOKEN"]).strip())
+
+    for key in (
+        "SERPAPI_API_KEY",
+        "APIFY_TOKEN",
+        "NTFY_URL",
+        "NTFY_TOKEN",
+        "DISCORD_WEBHOOK_URL",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+    ):
+        if os.environ.get(key):
+            secrets[key] = os.environ[key].strip()
+
+    if secrets.get("NTFY_URL") and not secrets["NTFY_URL"].startswith(("http://", "https://")):
+        secrets["NTFY_URL"] = "https://ntfy.sh/" + secrets["NTFY_URL"].lstrip("/")
+
+    return secrets
+
+
+# ---------------------------------------------------------------------------
+# SQLite State & Price-Drop Tracking
+# ---------------------------------------------------------------------------
+
+
+class SeenDB:
+    def __init__(self, path: Path, min_drop_eur: float = 3.0) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.min_drop_eur = min_drop_eur
+        self.conn = sqlite3.connect(path)
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS listings (
+                canonical_key TEXT PRIMARY KEY,
+                platform TEXT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                last_price_eur REAL,
+                lowest_price_eur REAL,
+                matched_category TEXT,
+                was_bargain INTEGER DEFAULT 0
+            )
+            """
+        )
+        self.conn.commit()
+
+    def record_and_check_new(self, item: Listing, is_bargain: bool) -> tuple[bool, float]:
+        now = datetime.now(timezone.utc).isoformat()
+        row = self.conn.execute(
+            "SELECT lowest_price_eur, was_bargain FROM listings WHERE canonical_key = ?",
+            (item.canonical_key,),
+        ).fetchone()
+
+        price_now = item.total_eur if item.total_eur else (item.price_eur or 0.0)
+        if row is None:
+            self.conn.execute(
+                """
+                INSERT INTO listings
+                (canonical_key, platform, title, url, first_seen, last_seen,
+                 last_price_eur, lowest_price_eur, matched_category, was_bargain)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item.canonical_key,
+                    item.platform,
+                    item.title,
+                    item.url,
+                    now,
+                    now,
+                    price_now,
+                    price_now,
+                    item.matched_category,
+                    1 if is_bargain else 0,
+                ),
+            )
+            self.conn.commit()
+            return (is_bargain, 0.0)
+
+        prev_lowest, prev_was_bargain = row
+        drop = 0.0
+        if prev_lowest is not None and price_now > 0 and (prev_lowest - price_now) >= self.min_drop_eur:
+            drop = round(prev_lowest - price_now, 2)
+        new_lowest = min(prev_lowest, price_now) if prev_lowest is not None and price_now > 0 else price_now
+
+        self.conn.execute(
+            """
+            UPDATE listings
+            SET last_seen = ?, last_price_eur = ?, lowest_price_eur = ?,
+                matched_category = COALESCE(NULLIF(?, ''), matched_category),
+                was_bargain = MAX(was_bargain, ?)
+            WHERE canonical_key = ?
+            """,
+            (
+                now,
+                price_now,
+                new_lowest,
+                item.matched_category,
+                1 if is_bargain else 0,
+                item.canonical_key,
+            ),
+        )
+        self.conn.commit()
+
+        should_alert = is_bargain and (not prev_was_bargain or drop >= self.min_drop_eur)
+        return (should_alert, drop)
+
+    def close(self) -> None:
+        self.conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 1. Kleinanzeigen (FREE — MCP stdio with HTML fallback)
+# ---------------------------------------------------------------------------
+
+
+class KleinanzeigenMCPClient:
+    def __init__(self) -> None:
+        self.proc: subprocess.Popen[str] | None = None
+        self._req_id = 0
+        self.search_tool_name = "kleinanzeigen_search"
+        self.search_props: dict[str, Any] = {}
+
+    def __enter__(self) -> KleinanzeigenMCPClient:
+        npx = shutil.which("npx")
+        if not npx:
+            raise RuntimeError("npx not found in PATH")
+        self.proc = subprocess.Popen(
+            [npx, "-y", "kleinanzeigen-mcp-v2"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        self._call(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "deal-hunter", "version": "1.0.0"},
+            },
+        )
+        self._notify("notifications/initialized", {})
+        tools_res = self._call("tools/list", {})
+        for t in tools_res.get("tools", []):
+            if t.get("name") == "kleinanzeigen_search" or "search" in t.get("name", ""):
+                self.search_tool_name = t["name"]
+                self.search_props = t.get("inputSchema", {}).get("properties", {})
+                break
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        if self.proc:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=3)
+            except Exception:
+                self.proc.kill()
+
+    def _notify(self, method: str, params: dict[str, Any]) -> None:
+        assert self.proc and self.proc.stdin
+        self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method, "params": params}) + "\n")
+        self.proc.stdin.flush()
+
+    def _call(self, method: str, params: dict[str, Any], timeout: float = 35.0) -> dict[str, Any]:
+        assert self.proc and self.proc.stdin and self.proc.stdout
+        self._req_id += 1
+        rid = self._req_id
+        self.proc.stdin.write(
+            json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n"
+        )
+        self.proc.stdin.flush()
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise RuntimeError("kleinanzeigen-mcp-v2 closed stdout unexpectedly")
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("id") == rid:
+                if "error" in msg:
+                    raise RuntimeError(f"MCP error: {msg['error']}")
+                return msg.get("result", {})
+        raise TimeoutError(f"MCP call {method} timed out")
+
+    def search(self, query: str, max_price: int, min_price: int = 0) -> list[dict[str, Any]]:
+        args: dict[str, Any] = {}
+        for key in ("query", "keywords", "q", "search", "searchTerm"):
+            if key in self.search_props:
+                args[key] = query
+                break
+        else:
+            args["query"] = query
+
+        for key in ("max_price", "maxPrice", "price_max", "priceMax"):
+            if key in self.search_props:
+                args[key] = max_price
+                break
+
+        if min_price > 0:
+            for key in ("min_price", "minPrice", "price_min", "priceMin"):
+                if key in self.search_props:
+                    args[key] = min_price
+                    break
+
+        res = self._call("tools/call", {"name": self.search_tool_name, "arguments": args})
+        if isinstance(res.get("structuredContent"), dict):
+            sc = res["structuredContent"]
+            for k in ("items", "listings", "results", "ads"):
+                if isinstance(sc.get(k), list):
+                    return sc[k]
+        for block in res.get("content", []):
+            if block.get("type") == "text":
+                txt = block.get("text", "").strip()
+                try:
+                    parsed = json.loads(txt)
+                    if isinstance(parsed, list):
+                        return parsed
+                    if isinstance(parsed, dict):
+                        for k in ("items", "listings", "results", "ads"):
+                            if isinstance(parsed.get(k), list):
+                                return parsed[k]
+                except json.JSONDecodeError:
+                    pass
+        return []
+
+
+def scrape_kleinanzeigen_html(
+    client: httpx.Client,
+    query: str,
+    max_price: int,
+    min_price: int = 0,
+) -> list[Listing]:
+    slug = quote_plus(query).replace("+", "-")
+    price_seg = f"s-preis:{min_price}:{max_price}" if min_price > 0 else f"s-preis::{max_price}"
+    url = f"https://www.kleinanzeigen.de/{price_seg}/{slug}/k0"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
+        "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
+    }
+    resp = client.get(url, headers=headers, timeout=20.0, follow_redirects=True)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    out: list[Listing] = []
+    for art in soup.select("article.aditem"):
+        ad_id = art.get("data-adid", "")
+        a = art.select_one("a.ellipsis")
+        if not a:
+            continue
+        title = a.get_text(" ", strip=True)
+        href = urljoin("https://www.kleinanzeigen.de", a.get("href", ""))
+        price_el = art.select_one(".aditem-main--middle--price-shipping--price")
+        raw_p = price_el.get_text(" ", strip=True) if price_el else ""
+        price_val, cur = parse_price(raw_p)
+        desc_el = art.select_one(".aditem-main--middle--description")
+        loc_el = art.select_one(".aditem-main--top--left")
+        out.append(
+            Listing(
+                platform="kleinanzeigen",
+                listing_id=str(ad_id),
+                title=title,
+                price_eur=price_val,
+                shipping_eur=None,
+                url=href,
+                location=loc_el.get_text(" ", strip=True) if loc_el else "DE",
+                country="DE",
+                description=desc_el.get_text(" ", strip=True) if desc_el else "",
+                currency=cur,
+                raw_price=raw_p,
+                is_make_offer=("vb" in raw_p.lower() and price_val is None),
+            )
+        )
+    return out
+
+
+def fetch_kleinanzeigen(
+    client: httpx.Client,
+    queries: list[tuple[str, int]],
+    min_price: int = 0,
+    debug: bool = False,
+) -> tuple[list[Listing], str]:
+    results: list[Listing] = []
+    seen_ids: set[str] = set()
+    method_used = f"mcp (free, {len(queries)}q)"
+
+    try:
+        with KleinanzeigenMCPClient() as mcp:
+            for q, max_p in queries:
+                try:
+                    rows = mcp.search(q, max_price=max_p, min_price=min_price)
+                except Exception as exc:
+                    if debug:
+                        print(f"[mcp:{q}] error: {exc}", file=sys.stderr)
+                    continue
+                for r in rows:
+                    ad_id = str(r.get("id") or r.get("ad_id") or r.get("adId") or "")
+                    url = str(r.get("url") or r.get("link") or "")
+                    if url and not url.startswith("http"):
+                        url = urljoin("https://www.kleinanzeigen.de", url)
+                    key = ad_id or url
+                    if not key or key in seen_ids:
+                        continue
+                    seen_ids.add(key)
+                    p_val, cur, raw_p = extract_any_price_from_dict(r)
+                    ship_val = None
+                    if r.get("shipping_price") is not None:
+                        ship_val, _ = parse_price(r.get("shipping_price"))
+                    results.append(
+                        Listing(
+                            platform="kleinanzeigen",
+                            listing_id=ad_id,
+                            title=str(r.get("title") or ""),
+                            price_eur=p_val,
+                            shipping_eur=ship_val,
+                            url=url,
+                            location=str(r.get("location") or r.get("city") or "DE"),
+                            country="DE",
+                            description=str(r.get("description") or r.get("snippet") or ""),
+                            currency=cur,
+                            raw_price=raw_p,
+                            is_make_offer=("vb" in raw_p.lower() and p_val is None),
+                        )
+                    )
+        if not results or sum(1 for x in results if x.price_eur is None) / len(results) > 0.65:
+            raise RuntimeError("MCP omitted prices -> switching to HTML parser")
+    except Exception as mcp_err:
+        if debug:
+            print(f"[mcp] fallback to HTML ({mcp_err})", file=sys.stderr)
+        results = []
+        seen_ids = set()
+        method_used = f"html-direct ({type(mcp_err).__name__}, {len(queries)}q)"
+        for q, max_p in queries:
+            try:
+                for item in scrape_kleinanzeigen_html(client, q, max_price=max_p, min_price=min_price):
+                    if item.canonical_key not in seen_ids:
+                        seen_ids.add(item.canonical_key)
+                        results.append(item)
+            except Exception as exc:
+                if debug:
+                    print(f"[html:{q}] error: {exc}", file=sys.stderr)
+            time.sleep(0.35)
+
+    return results, method_used
+
+
+# ---------------------------------------------------------------------------
+# 2. Willhaben.at (FREE — Direct __NEXT_DATA__ JSON)
+# ---------------------------------------------------------------------------
+
+
+def _find_adverts(obj: Any) -> list[dict[str, Any]]:
+    if isinstance(obj, dict):
+        if "advertSummary" in obj and isinstance(obj["advertSummary"], list):
+            return obj["advertSummary"]
+        for v in obj.values():
+            found = _find_adverts(v)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _find_adverts(v)
+            if found:
+                return found
+    return []
+
+
+def fetch_willhaben_direct(client: httpx.Client, queries: list[str]) -> tuple[list[Listing], str]:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
+        "Accept-Language": "de-AT,de;q=0.9,en;q=0.8",
+    }
+    results: list[Listing] = []
+    seen: set[str] = set()
+
+    for q in queries:
+        url = f"https://www.willhaben.at/iad/kaufen-und-verkaufen/marktplatz?keyword={quote_plus(q)}&rows=40"
+        try:
+            resp = client.get(url, headers=headers, timeout=25.0)
+            resp.raise_for_status()
+        except Exception:
+            continue
+        soup = BeautifulSoup(resp.text, "html.parser")
+        script = soup.find("script", id="__NEXT_DATA__")
+        if not script or not script.string:
+            continue
+        data = json.loads(script.string)
+        for ad in _find_adverts(data):
+            ad_id = str(ad.get("id") or "")
+            if not ad_id or ad_id in seen:
+                continue
+            seen.add(ad_id)
+            attrs: dict[str, str] = {}
+            for a in (ad.get("attributes") or {}).get("attribute", []):
+                name = a.get("name")
+                vals = a.get("values") or []
+                if name and vals:
+                    attrs[name] = str(vals[0])
+
+            seo_url = attrs.get("SEO_URL", "")
+            ad_url = (
+                urljoin("https://www.willhaben.at/iad/", seo_url.lstrip("/"))
+                if seo_url
+                else f"https://www.willhaben.at/iad/object?adId={ad_id}"
+            )
+            raw_p = attrs.get("PRICE/AMOUNT") or attrs.get("PRICE") or attrs.get("PRICE_FOR_DISPLAY") or ""
+            p_val, cur = parse_price(raw_p)
+            loc = ", ".join(x for x in (attrs.get("LOCATION"), attrs.get("STATE")) if x) or "AT"
+            results.append(
+                Listing(
+                    platform="willhaben",
+                    listing_id=ad_id,
+                    title=str(ad.get("description") or attrs.get("HEADING") or ""),
+                    price_eur=p_val,
+                    shipping_eur=None,
+                    url=ad_url,
+                    location=loc,
+                    country="AT",
+                    description=attrs.get("BODY_DYN", ""),
+                    currency=cur,
+                    raw_price=raw_p,
+                )
+            )
+        time.sleep(0.3)
+
+    return results, f"AT direct JSON (free, {len(queries)}q)"
+
+
+# ---------------------------------------------------------------------------
+# 3 & 4. Marktplaats.nl & 2dehands.be (FREE — Adevinta JSON)
+# ---------------------------------------------------------------------------
+
+
+def fetch_adevinta_direct(
+    client: httpx.Client,
+    platform: str,
+    domain: str,
+    cc: str,
+    queries: list[str],
+) -> tuple[list[Listing], str]:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
+        "Accept": "application/json",
+    }
+    results: list[Listing] = []
+    seen: set[str] = set()
+
+    for q in queries:
+        try:
+            resp = client.get(
+                f"https://{domain}/lrp/api/search",
+                params={
+                    "query": q,
+                    "limit": "30",
+                    "offset": "0",
+                    "searchInTitleAndDescription": "true",
+                    "viewOptions": "list-view",
+                },
+                headers=headers,
+                timeout=25.0,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception:
+            continue
+        for ad in data.get("listings", []):
+            lid = str(ad.get("itemId") or "")
+            if not lid or lid in seen:
+                continue
+            seller_name = str((ad.get("sellerInformation") or {}).get("sellerName") or "")
+            if lid.startswith("a") or "catawiki" in seller_name.lower():
+                continue
+            seen.add(lid)
+            p_info = ad.get("priceInfo") or {}
+            p_type = str(p_info.get("priceType") or "")
+            p_val, cur = parse_price(p_info)
+            is_offer = p_type in ("FAST_BID", "MIN_BID", "SEE_DESCRIPTION") and (p_val is None or p_val < 5.0)
+            vip = str(ad.get("vipUrl") or "")
+            url = urljoin(f"https://{domain}", vip) if vip else f"https://{domain}/v/{lid}"
+            loc_obj = ad.get("location") or {}
+            city = str(loc_obj.get("cityName") or "")
+            country_code = str(loc_obj.get("countryAbbreviation") or cc).upper()
+            results.append(
+                Listing(
+                    platform=platform,
+                    listing_id=lid,
+                    title=str(ad.get("title") or ""),
+                    price_eur=p_val,
+                    shipping_eur=None,
+                    url=url,
+                    location=f"{city}, {country_code}".strip(", "),
+                    country=country_code,
+                    description=str(ad.get("description") or ""),
+                    currency=cur,
+                    raw_price=p_type,
+                    is_make_offer=is_offer,
+                )
+            )
+        time.sleep(0.25)
+
+    return results, f"{cc} direct JSON (free, {len(queries)}q)"
+
+
+# ---------------------------------------------------------------------------
+# 5. Vinted EU (FREE Direct svc-catalogue + Apify fallback)
+# ---------------------------------------------------------------------------
+
+
+def fetch_vinted_direct(queries: list[str]) -> tuple[list[Listing], str]:
+    base_headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
+        "Origin": "https://www.vinted.de",
+        "Referer": "https://www.vinted.de/",
+        "Platform": "web",
+        "Locale": "de-DE",
+        "X-Next-App": "marketplace-web",
+    }
+    results: list[Listing] = []
+    seen: set[str] = set()
+
+    with httpx.Client(follow_redirects=True, headers=base_headers, timeout=20.0) as vclient:
+        warm = vclient.get("https://www.vinted.de/how_it_works", headers={"Accept": "text/html"})
+        if warm.status_code in (401, 403, 429):
+            raise PermissionError(f"Vinted warmup blocked ({warm.status_code})")
+
+        for q in queries:
+            resp = vclient.get(
+                "https://api.vinted.de/svc-catalogue/items",
+                params={
+                    "search_text": q,
+                    "order": "newest_first",
+                    "page": "1",
+                    "per_page": "30",
+                },
+            )
+            if resp.status_code in (401, 403, 404, 429):
+                if not results:
+                    raise PermissionError(f"Vinted svc-catalogue returned {resp.status_code}")
+                break
+            resp.raise_for_status()
+            data = resp.json()
+            rows = data.get("items") or data.get("catalog_items") or []
+            for item in rows:
+                lid = str(item.get("id") or "")
+                if not lid or lid in seen:
+                    continue
+                seen.add(lid)
+                p_obj = item.get("price") or item.get("total_item_price")
+                p_val, cur = parse_price(p_obj)
+                if isinstance(p_obj, dict) and p_obj.get("currency_code"):
+                    cur = str(p_obj["currency_code"]).upper()
+                url = str(item.get("url") or item.get("path") or "")
+                if url and not url.startswith("http"):
+                    url = urljoin("https://www.vinted.de", url)
+                elif not url:
+                    url = f"https://www.vinted.de/items/{lid}"
+                user_obj = item.get("user") if isinstance(item.get("user"), dict) else {}
+                cc = str(user_obj.get("country_iso_code") or "").upper()
+                status = str(item.get("status") or "")
+                brand = str(item.get("brand_title") or "")
+                results.append(
+                    Listing(
+                        platform="vinted",
+                        listing_id=lid,
+                        title=str(item.get("title") or ""),
+                        price_eur=p_val,
+                        shipping_eur=None,
+                        url=url,
+                        location=cc or "EU",
+                        country=cc,
+                        description=f"{brand} {status}".strip(),
+                        currency=cur,
+                        raw_price=str(p_obj or ""),
+                    )
+                )
+            time.sleep(0.5)
+
+    return results, f"DE/EU svc-catalogue (free, {len(queries)}q)"
+
+
+# ---------------------------------------------------------------------------
+# 6. eBay EU via SerpApi REST
+# ---------------------------------------------------------------------------
+
+
+def fetch_ebay(
+    client: httpx.Client,
+    api_key: str,
+    jobs: list[tuple[str, str, str, dict[str, str]]],
+    mode: str,
+) -> tuple[list[Listing], str]:
+    results: list[Listing] = []
+    seen_ids: set[str] = set()
+    errors = 0
+
+    for dom, cc, q, extra in jobs:
+        params: dict[str, str] = {
+            "engine": "ebay",
+            "ebay_domain": dom,
+            "_nkw": q,
+            "LH_PrefLoc": "1",
+            "_sop": "10",
+            "api_key": api_key,
+        }
+        params.update(extra)
+        try:
+            resp = client.get("https://serpapi.com/search.json", params=params, timeout=30.0)
+            resp.raise_for_status()
+            data = resp.json()
+            for r in data.get("organic_results", []):
+                pid = str(r.get("product_id") or r.get("link") or "")
+                if not pid or pid in seen_ids:
+                    continue
+                seen_ids.add(pid)
+                p_val, cur = parse_price(r.get("price"))
+                ship_val, _ = parse_price(r.get("shipping"))
+
+                exts = " ".join(str(x) for x in (r.get("extensions") or []) if isinstance(x, str))
+                raw_loc = str(r.get("location") or r.get("item_location") or "").strip()
+                loc_str = " | ".join(x for x in (dom, raw_loc) if x)
+                is_auction = extra.get("LH_Auction") == "1" or bool(re.search(r"\b(gebot|bid|enchère|offerte)\b", exts, re.I))
+                is_parts_query = extra.get("LH_ItemCondition") == "7000"
+                desc_parts = [str(x) for x in (r.get("subtitle"), r.get("condition"), exts) if x]
+                if is_parts_query and "defekt" not in " ".join(desc_parts).lower():
+                    desc_parts.append("defekt")
+                if is_auction:
+                    desc_parts.append("[AUCTION]")
+
+                results.append(
+                    Listing(
+                        platform="ebay",
+                        listing_id=pid,
+                        title=str(r.get("title") or ""),
+                        price_eur=p_val,
+                        shipping_eur=ship_val,
+                        url=clean_url(str(r.get("link") or "")),
+                        location=loc_str,
+                        country=cc if not raw_loc else "",
+                        description=" ".join(desc_parts),
+                        currency=cur,
+                        raw_price=str(
+                            r.get("price", {}).get("raw", "")
+                            if isinstance(r.get("price"), dict)
+                            else r.get("price", "")
+                        ),
+                    )
+                )
+        except Exception:
+            errors += 1
+
+    note = f"{len(jobs)} queries ({mode})" + (f", {errors} failed" if errors else "")
+    return results, note
+
+
+# ---------------------------------------------------------------------------
+# 7-8. Apify REST Scrapers (Vinted fallback, Subito, Leboncoin)
+# ---------------------------------------------------------------------------
+
+
+class ApifyQuotaError(RuntimeError):
+    pass
+
+
+def run_apify_actor(
+    client: httpx.Client,
+    token: str,
+    actor_id: str,
+    payload: dict[str, Any],
+    timeout_s: int = 120,
+) -> list[dict[str, Any]]:
+    slug = actor_id.replace("/", "~")
+    url = f"https://api.apify.com/v2/acts/{slug}/run-sync-get-dataset-items"
+    resp = client.post(
+        url,
+        params={"token": token, "timeout": str(timeout_s), "memory": "1024"},
+        json=payload,
+        timeout=timeout_s + 20,
+    )
+    if resp.status_code == 402:
+        raise ApifyQuotaError("Apify credits exhausted (402 Payment Required)")
+    resp.raise_for_status()
+    data = resp.json()
+    return data if isinstance(data, list) else []
+
+
+def _extract_str(d: dict[str, Any], *keys: str) -> str:
+    for k in keys:
+        v = d.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+        if isinstance(v, (int, float)):
+            return str(v)
+    return ""
+
+
+def _extract_location(d: dict[str, Any], fallback: str) -> str:
+    loc = d.get("location")
+    if isinstance(loc, dict):
+        parts = [str(loc.get(k)) for k in ("city", "city_label", "region", "country", "zipcode") if loc.get(k)]
+        if parts:
+            return ", ".join(parts)
+    if isinstance(loc, str) and loc.strip():
+        return loc.strip()
+    return _extract_str(d, "city", "place", "town", "region", "country") or fallback
+
+
+def fetch_vinted_apify(client: httpx.Client, token: str, queries: list[str]) -> tuple[list[Listing], str]:
+    batches = [["de", "fr", "it", "nl", "es"], ["be", "at"]]
+    results: list[Listing] = []
+    seen: set[str] = set()
+
+    for q in queries:
+        for countries in batches:
+            rows = run_apify_actor(
+                client,
+                token,
+                "kazkn/vinted-smart-scraper",
+                {
+                    "workflowPreset": "QUICK_SEARCH",
+                    "query": q,
+                    "countries": countries,
+                    "maxItems": 25,
+                },
+            )
+            for r in rows:
+                if r.get("recordType") == "ARBITRAGE_SUMMARY":
+                    continue
+                url = _extract_str(r, "url", "itemUrl", "link")
+                lid = _extract_str(r, "id", "itemId") or url
+                if not lid or lid in seen:
+                    continue
+                seen.add(lid)
+                p_val, cur, raw_p = extract_any_price_from_dict(r)
+                cc = _extract_str(r, "country", "countryCode").upper()
+                results.append(
+                    Listing(
+                        platform="vinted",
+                        listing_id=lid,
+                        title=_extract_str(r, "title", "name"),
+                        price_eur=p_val,
+                        shipping_eur=None,
+                        url=url,
+                        location=cc or "EU",
+                        country=cc,
+                        description=_extract_str(r, "description", "brand", "condition"),
+                        currency=str(r.get("currency") or cur).upper(),
+                        raw_price=raw_p,
+                    )
+                )
+    return results, "Apify 7 EU countries"
+
+
+def fetch_subito(client: httpx.Client, token: str, urls: list[str]) -> tuple[list[Listing], str]:
+    results: list[Listing] = []
+    seen: set[str] = set()
+    for search_url in urls:
+        rows = run_apify_actor(
+            client,
+            token,
+            "azzouzana/subito-scraper-pro-by-search-url",
+            {"searchUrl": search_url, "maxItems": 25},
+        )
+        for r in rows:
+            url = _extract_str(r, "url", "link", "adUrl")
+            lid = _extract_str(r, "id", "urn", "adId") or url
+            if not lid or lid in seen:
+                continue
+            seen.add(lid)
+            p_val, cur, raw_p = extract_any_price_from_dict(r)
+            if p_val is None and isinstance(r.get("features"), dict):
+                p_val, cur = parse_price(r["features"].get("price"))
+                raw_p = str(r["features"].get("price") or "")
+            results.append(
+                Listing(
+                    platform="subito",
+                    listing_id=lid,
+                    title=_extract_str(r, "title", "subject", "name"),
+                    price_eur=p_val,
+                    shipping_eur=None,
+                    url=url,
+                    location=_extract_location(r, "IT"),
+                    country="IT",
+                    description=_extract_str(r, "description", "body"),
+                    currency=cur,
+                    raw_price=raw_p,
+                )
+            )
+    return results, f"IT ({len(urls)} search URLs)"
+
+
+def fetch_leboncoin(client: httpx.Client, token: str, urls: list[str]) -> tuple[list[Listing], str]:
+    rows = run_apify_actor(
+        client,
+        token,
+        "saswave/advanced-leboncoin-scraper",
+        {
+            "search_urls": urls,
+            "products_url": [],
+            "max_items": 25,
+        },
+    )
+    results: list[Listing] = []
+    seen: set[str] = set()
+    for r in rows:
+        url = _extract_str(r, "url", "link", "ad_url")
+        lid = _extract_str(r, "list_id", "id") or url
+        if not lid or lid in seen:
+            continue
+        seen.add(lid)
+        price_raw = r.get("price")
+        if isinstance(price_raw, list) and price_raw:
+            price_raw = price_raw[0]
+        p_val, cur = parse_price(price_raw)
+        if p_val is None:
+            p_val, cur, _ = extract_any_price_from_dict(r)
+        results.append(
+            Listing(
+                platform="leboncoin",
+                listing_id=lid,
+                title=_extract_str(r, "subject", "title", "name"),
+                price_eur=p_val,
+                shipping_eur=None,
+                url=url,
+                location=_extract_location(r, "FR"),
+                country="FR",
+                description=_extract_str(r, "body", "description"),
+                currency=cur,
+                raw_price=str(price_raw or ""),
+            )
+        )
+    return results, f"FR ({len(urls)} search URLs)"
+
+
+# ---------------------------------------------------------------------------
+# Report Rendering & Push Notifications
+# ---------------------------------------------------------------------------
+
+
+def render_markdown(
+    profile: HuntProfile,
+    statuses: list[PlatformStatus],
+    bargains: list[Listing],
+    near_misses: list[Listing],
+    make_offers: list[Listing],
+    show_all: bool,
+) -> str:
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    lines = [
+        f"# {profile.title} — {now_str}",
+        "",
+        "## Platform Coverage",
+        "",
+        "| Platform | Status | Scanned | Bargains | New/Drops | Details |",
+        "| :--- | :--- | ---: | ---: | ---: | :--- |",
+    ]
+    for s in statuses:
+        lines.append(
+            f"| {s.platform} | {s.status} | {s.raw_hits} | {s.bargains} | {s.new_bargains} | {s.detail} |"
+        )
+
+    if profile.show_fixer_section:
+        fixer_picks = [b for b in bargains if b.is_fixer_pick or b.total_eur <= 45.0]
+        if fixer_picks:
+            lines += [
+                "",
+                f"## ⚙️ Cheap Fixer & Likely Cog-Defect Picks ({len(fixer_picks)})",
+                "",
+                "| Total (€) | Limit (€) | Platform | Notes | Title | Link |",
+                "| ---: | ---: | :--- | :--- | :--- | :--- |",
+            ]
+            for b in sorted(fixer_picks, key=lambda x: x.total_eur)[:15]:
+                ship_mark = "~" if b.shipping_estimated else ""
+                safe_title = b.title.replace("|", "/")[:55]
+                notes_str = ", ".join(b.notes[:2])
+                lines.append(
+                    f"| {ship_mark}€{b.total_eur:.2f} | €{b.threshold_eur:.0f} | {b.platform} | "
+                    f"{notes_str} | {safe_title} | [Open]({b.url}) |"
+                )
+
+    label = "All Matching Bargains" if show_all else "New Bargains & Price Drops"
+    lines += ["", f"## {label} ({len(bargains)})", ""]
+
+    if not bargains:
+        lines.append(profile.empty_message)
+    else:
+        lines += [
+            "| # | Deal | Total (€) | Limit (€) | Save | Platform | Notes | Link |",
+            "| ---: | :--- | ---: | ---: | ---: | :--- | :--- | :--- |",
+        ]
+        for idx, b in enumerate(bargains, 1):
+            drop_tag = f" 🔥-€{b.price_drop_eur:.0f}" if b.price_drop_eur > 0 else ""
+            cog_tag = " ⚙️" if b.is_fixer_pick else ""
+            ship_mark = "~" if b.shipping_estimated else ""
+            safe_title = b.title.replace("|", "/")[:58]
+            notes_str = ", ".join(b.notes[:2]) if b.notes else b.location[:22]
+            lines.append(
+                f"| {idx} | **{b.matched_category}**{cog_tag}{drop_tag} — {safe_title} | "
+                f"{ship_mark}€{b.total_eur:.2f} | €{b.threshold_eur:.0f} | "
+                f"{b.discount_pct:.0f}% | {b.platform} | {notes_str} | [Open]({b.url}) |"
+            )
+
+        lines += ["", "## Top 8 Deal Cards", ""]
+        for idx, b in enumerate(bargains[:8], 1):
+            notes_str = f" · _{', '.join(b.notes)}_" if b.notes else ""
+            drop_str = f" (**PRICE DROP -€{b.price_drop_eur:.2f}!**)" if b.price_drop_eur > 0 else ""
+            lines += [
+                f"### {idx}. {b.matched_category} — €{b.total_eur:.2f} (max €{b.threshold_eur:.0f}, -{b.discount_pct:.0f}%){drop_str}",
+                f"- **Title:** {b.title}",
+                f"- **Price:** €{b.price_eur:.2f} + {'~' if b.shipping_estimated else ''}€{b.shipping_eur:.2f} shipping{notes_str}",
+                f"- **Source:** `{b.platform}` ({b.location or b.country})",
+                f"- **Link:** {b.url}",
+                "",
+            ]
+
+    if profile.show_near_misses and near_misses:
+        lines += [
+            "",
+            f"## Closest Near-Misses (within +{int(round((profile.near_miss_factor - 1) * 100))}% of threshold — great for haggling / VB!)",
+            "",
+            "| Category | Total (€) | Limit (€) | Platform | Title | Link |",
+            "| :--- | ---: | ---: | :--- | :--- | :--- |",
+        ]
+        for n in near_misses[:20]:
+            safe_title = n.title.replace("|", "/")[:55]
+            lines.append(
+                f"| {n.matched_category} | ~€{n.total_eur:.0f} | €{n.threshold_eur:.0f} | "
+                f"{n.platform} | {safe_title} | [Open]({n.url}) |"
+            )
+
+    if profile.show_make_offers and make_offers:
+        lines += [
+            "",
+            "## Make-an-Offer / Bieden / VB / €1 / Free Watchlist",
+            "",
+            "| Category | Platform | Location | Note | Title | Link |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        ]
+        for m in make_offers[:20]:
+            safe_title = m.title.replace("|", "/")[:55]
+            note = ", ".join(m.notes[:1]) or (m.raw_price[:18] if m.raw_price else "VB/Offer")
+            lines.append(
+                f"| {m.matched_category} | {m.platform} | {m.location[:18]} | {note} | {safe_title} | [Open]({m.url}) |"
+            )
+
+    return "\n".join(lines) + "\n"
+
+
+def send_notifications(
+    client: httpx.Client,
+    profile: HuntProfile,
+    secrets: dict[str, str],
+    bargains: list[Listing],
+) -> None:
+    if not bargains:
+        return
+    top = bargains[:8]
+    summary_lines = []
+    for b in top:
+        drop = f" [DROP -€{b.price_drop_eur:.0f}]" if b.price_drop_eur > 0 else ""
+        cog = " ⚙️" if b.is_fixer_pick else ""
+        summary_lines.append(
+            f"• {b.matched_category}{cog}{drop}: €{b.total_eur:.0f} (≤€{b.threshold_eur:.0f}) "
+            f"[{b.platform}] {b.title[:55]}\n  {b.url}"
+        )
+    body = "\n".join(summary_lines)
+    title = (
+        profile.ntfy_title(bargains)
+        if profile.ntfy_title
+        else f"{profile.title}: {len(bargains)} new deal(s)!"
+    )
+    priority = profile.ntfy_priority(bargains) if profile.ntfy_priority else "default"
+
+    if secrets.get("NTFY_URL"):
+        headers = {
+            "Title": title,
+            "Tags": profile.ntfy_tags,
+            "Priority": priority,
+        }
+        if secrets.get("NTFY_TOKEN"):
+            headers["Authorization"] = f"Bearer {secrets['NTFY_TOKEN']}"
+        try:
+            client.post(secrets["NTFY_URL"], content=body.encode("utf-8"), headers=headers, timeout=15.0)
+        except Exception as e:
+            print(f"[warn] ntfy notification failed: {e}", file=sys.stderr)
+
+    if secrets.get("DISCORD_WEBHOOK_URL"):
+        try:
+            client.post(
+                secrets["DISCORD_WEBHOOK_URL"],
+                json={"content": f"**{title}**\n{body[:1850]}"},
+                timeout=15.0,
+            )
+        except Exception as e:
+            print(f"[warn] Discord notification failed: {e}", file=sys.stderr)
+
+    if secrets.get("TELEGRAM_BOT_TOKEN") and secrets.get("TELEGRAM_CHAT_ID"):
+        try:
+            client.post(
+                f"https://api.telegram.org/bot{secrets['TELEGRAM_BOT_TOKEN']}/sendMessage",
+                json={
+                    "chat_id": secrets["TELEGRAM_CHAT_ID"],
+                    "text": f"{title}\n\n{body[:3800]}",
+                    "disable_web_page_preview": True,
+                },
+                timeout=15.0,
+            )
+        except Exception as e:
+            print(f"[warn] Telegram notification failed: {e}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# Sweep Orchestrator & CLI
+# ---------------------------------------------------------------------------
+
+
+def run_sweep(
+    profile: HuntProfile,
+    args: argparse.Namespace,
+    selected: list[str],
+    secrets: dict[str, str],
+    db: SeenDB,
+    report_path: Path,
+) -> None:
+    statuses: list[PlatformStatus] = []
+    display_bargains: list[Listing] = []
+    notify_bargains: list[Listing] = []
+    near_misses: list[Listing] = []
+    make_offers: list[Listing] = []
+    apify_exhausted = False
+
+    with httpx.Client(follow_redirects=True) as client:
+        for plat in selected:
+            st = PlatformStatus(platform=plat, status="OK")
+            raw_items: list[Listing] = []
+            try:
+                if plat == "kleinanzeigen":
+                    if not profile.kleinanzeigen_queries:
+                        st.status, st.detail = "SKIPPED", "no queries configured"
+                        statuses.append(st)
+                        continue
+                    raw_items, st.detail = fetch_kleinanzeigen(
+                        client,
+                        profile.kleinanzeigen_queries,
+                        min_price=profile.kleinanzeigen_min_price,
+                        debug=args.debug,
+                    )
+                elif plat == "willhaben":
+                    if not profile.willhaben_queries:
+                        st.status, st.detail = "SKIPPED", "no queries configured"
+                        statuses.append(st)
+                        continue
+                    raw_items, st.detail = fetch_willhaben_direct(client, profile.willhaben_queries)
+                elif plat == "marktplaats":
+                    if not profile.adevinta_queries:
+                        st.status, st.detail = "SKIPPED", "no queries configured"
+                        statuses.append(st)
+                        continue
+                    raw_items, st.detail = fetch_adevinta_direct(
+                        client, "marktplaats", "www.marktplaats.nl", "NL", profile.adevinta_queries
+                    )
+                elif plat == "2dehands":
+                    if not profile.adevinta_queries:
+                        st.status, st.detail = "SKIPPED", "no queries configured"
+                        statuses.append(st)
+                        continue
+                    raw_items, st.detail = fetch_adevinta_direct(
+                        client, "2dehands", "www.2dehands.be", "BE", profile.adevinta_queries
+                    )
+                elif plat == "vinted":
+                    if not profile.vinted_queries and not profile.vinted_apify_queries:
+                        st.status, st.detail = "SKIPPED", "no queries configured"
+                        statuses.append(st)
+                        continue
+                    try:
+                        raw_items, st.detail = fetch_vinted_direct(profile.vinted_queries)
+                    except Exception as direct_err:
+                        tok = secrets.get("APIFY_TOKEN", "")
+                        if tok and profile.vinted_apify_queries and not args.skip_apify and not args.free_only and not apify_exhausted:
+                            raw_items, st.detail = fetch_vinted_apify(client, tok, profile.vinted_apify_queries)
+                        else:
+                            st.status = "SKIPPED"
+                            st.detail = f"direct blocked ({str(direct_err)[:70]}); no Apify fallback"
+                            statuses.append(st)
+                            continue
+                elif plat == "ebay":
+                    jobs = profile.ebay_jobs.get(args.ebay_mode) or profile.ebay_jobs.get("compact") or []
+                    if not jobs:
+                        st.status, st.detail = "SKIPPED", "no eBay jobs configured"
+                        statuses.append(st)
+                        continue
+                    key = secrets.get("SERPAPI_API_KEY", "")
+                    if not key:
+                        st.status, st.detail = "SKIPPED", "missing SERPAPI_API_KEY"
+                        statuses.append(st)
+                        continue
+                    raw_items, st.detail = fetch_ebay(client, key, jobs, mode=args.ebay_mode)
+                elif plat == "subito":
+                    if not profile.subito_urls:
+                        st.status, st.detail = "SKIPPED", "no Subito URLs configured"
+                        statuses.append(st)
+                        continue
+                    if apify_exhausted:
+                        st.status, st.detail = "SKIPPED", "Apify 402 (credits exhausted)"
+                        statuses.append(st)
+                        continue
+                    tok = secrets.get("APIFY_TOKEN", "")
+                    if not tok:
+                        st.status, st.detail = "SKIPPED", "missing APIFY_TOKEN"
+                        statuses.append(st)
+                        continue
+                    raw_items, st.detail = fetch_subito(client, tok, profile.subito_urls)
+                elif plat == "leboncoin":
+                    if not profile.leboncoin_urls:
+                        st.status, st.detail = "SKIPPED", "no Leboncoin URLs configured"
+                        statuses.append(st)
+                        continue
+                    if apify_exhausted:
+                        st.status, st.detail = "SKIPPED", "Apify 402 (credits exhausted)"
+                        statuses.append(st)
+                        continue
+                    tok = secrets.get("APIFY_TOKEN", "")
+                    if not tok:
+                        st.status, st.detail = "SKIPPED", "missing APIFY_TOKEN"
+                        statuses.append(st)
+                        continue
+                    raw_items, st.detail = fetch_leboncoin(client, tok, profile.leboncoin_urls)
+                else:
+                    st.status, st.detail = "SKIPPED", "unknown platform"
+                    statuses.append(st)
+                    continue
+            except ApifyQuotaError as qerr:
+                apify_exhausted = True
+                st.status = "SKIPPED"
+                st.detail = str(qerr)
+                statuses.append(st)
+                continue
+            except Exception as exc:
+                st.status = "ERROR"
+                st.detail = f"{type(exc).__name__}: {str(exc)[:90]}"
+                statuses.append(st)
+                continue
+
+            st.raw_hits = len(raw_items)
+            for item in raw_items:
+                is_bargain, reason = profile.classify(item)
+                should_alert, drop = db.record_and_check_new(item, is_bargain)
+                if is_bargain:
+                    st.bargains += 1
+                    item.price_drop_eur = drop
+                    item.is_new = should_alert
+                    if should_alert:
+                        st.new_bargains += 1
+                        notify_bargains.append(item)
+                    if args.include_seen or should_alert:
+                        display_bargains.append(item)
+                else:
+                    if profile.show_make_offers and item.is_make_offer and item.matched_category:
+                        make_offers.append(item)
+                    elif (
+                        profile.show_near_misses
+                        and item.matched_category
+                        and item.threshold_eur > 0
+                        and 0 < item.total_eur <= item.threshold_eur * profile.near_miss_factor
+                    ):
+                        near_misses.append(item)
+                    if args.debug and reason not in profile.debug_ignore_reasons:
+                        print(
+                            f"[debug:{plat}] €{item.price_eur} | {item.title[:55]} -> {reason}",
+                            file=sys.stderr,
+                        )
+
+            statuses.append(st)
+
+        rank_fn = profile.rank_score or (lambda x: x.discount_pct + (12.0 if x.price_drop_eur > 0 else 0.0))
+        display_bargains.sort(key=rank_fn, reverse=True)
+        notify_bargains.sort(key=rank_fn, reverse=True)
+        near_misses.sort(key=lambda x: (x.total_eur / x.threshold_eur) if x.threshold_eur else 99.0)
+
+        report = render_markdown(
+            profile,
+            statuses,
+            display_bargains,
+            near_misses,
+            make_offers,
+            show_all=args.include_seen,
+        )
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(report, encoding="utf-8")
+        print(report)
+
+        if not args.no_notify and notify_bargains:
+            send_notifications(client, profile, secrets, notify_bargains)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Modular Pan-European Deal Hunter (zero-LLM, EU Only)")
+    parser.add_argument(
+        "profile",
+        nargs="?",
+        help="Hunt profile name (e.g. nikon, parts). Omit with --list to show installed profiles.",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="List all available hunt profiles and exit",
+    )
+    parser.add_argument(
+        "--platforms",
+        default="",
+        help="Comma-separated platforms overriding the profile default",
+    )
+    parser.add_argument(
+        "--free-only",
+        action="store_true",
+        help="Only run the profile's 100%% free direct platforms",
+    )
+    parser.add_argument(
+        "--skip-apify",
+        action="store_true",
+        help="Skip Apify platforms (subito, leboncoin, vinted Apify fallback)",
+    )
+    parser.add_argument(
+        "--ebay-mode",
+        choices=("compact", "full"),
+        default="compact",
+        help="SerpApi eBay job set (compact or full)",
+    )
+    parser.add_argument(
+        "--include-seen",
+        action="store_true",
+        help="Display all matching bargains even if already seen in SQLite",
+    )
+    parser.add_argument(
+        "--no-notify",
+        action="store_true",
+        help="Disable push notifications for this run",
+    )
+    parser.add_argument(
+        "--watch",
+        type=float,
+        default=0.0,
+        metavar="MINUTES",
+        help="Loop continuously every N minutes",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print rejected listings & fetch diagnostics to stderr",
+    )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="Override SQLite state database path",
+    )
+    args = parser.parse_args()
+
+    if args.list or not args.profile:
+        profiles = discover_profiles()
+        print("Available deal-hunter profiles:")
+        for name in sorted(profiles):
+            p = profiles[name]
+            print(f"  - {name:<12} {p.description} (default: {','.join(p.default_platforms)})")
+        return 0 if args.list else 1
+
+    try:
+        profile = load_profile(args.profile)
+    except KeyError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.free_only:
+        selected = list(profile.free_platforms)
+    elif args.platforms:
+        selected = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
+    else:
+        selected = list(profile.default_platforms)
+
+    if args.skip_apify:
+        selected = [p for p in selected if p not in {"subito", "leboncoin"}]
+
+    data_dir = XDG_DATA / profile.data_dir_name
+    db_path = args.db or (data_dir / "seen.db")
+    report_path = data_dir / "latest-report.md"
+
+    secrets = load_secrets()
+    db = SeenDB(db_path, min_drop_eur=profile.min_drop_eur)
+
+    try:
+        while True:
+            run_sweep(profile, args, selected, secrets, db, report_path)
+            if args.watch <= 0:
+                break
+            print(f"[watch:{profile.name}] Sleeping {args.watch:g} min before next sweep...", file=sys.stderr)
+            time.sleep(args.watch * 60.0)
+    except KeyboardInterrupt:
+        print(f"\n[watch:{profile.name}] Stopped.", file=sys.stderr)
+    finally:
+        db.close()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

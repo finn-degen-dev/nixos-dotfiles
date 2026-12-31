@@ -28,6 +28,7 @@ NTFY_DATA_DIR = XDG_DATA / "ntfy"
 JSONL_PATH = NTFY_DATA_DIR / "notifications.jsonl"
 MD_PATH = NTFY_DATA_DIR / "notifications.md"
 NIKON_MD_PATH = XDG_DATA / "nikon-deals" / "notifications.md"
+PARTS_MD_PATH = XDG_DATA / "parts-deals" / "notifications.md"
 YT_MD_PATH = XDG_DATA / "yt-radar" / "notifications.md"
 
 STATE_DIR = XDG_STATE / "ntfy"
@@ -109,6 +110,12 @@ def is_nikon_msg(msg: dict[str, Any]) -> bool:
     return "nikon" in blob or ("camera" in tags and "moneybag" in tags)
 
 
+def is_parts_msg(msg: dict[str, Any]) -> bool:
+    tags = [str(t).lower() for t in (msg.get("tags") or [])]
+    blob = f"{msg.get('title', '')} {msg.get('message', '')}".lower()
+    return "parts/laptop" in blob or "parts deals" in blob or ("computer" in tags and "moneybag" in tags)
+
+
 def is_yt_radar_msg(msg: dict[str, Any]) -> bool:
     blob = f"{msg.get('title', '')} {msg.get('message', '')}".lower()
     return "yt radar" in blob or "youtube radar" in blob
@@ -174,6 +181,8 @@ def save_notification(msg: dict[str, Any]) -> dict[str, Any]:
     append_markdown(MD_PATH, "ntfy Notification Archive", md_entry)
     if is_nikon_msg(record):
         append_markdown(NIKON_MD_PATH, "Nikon 1 Deals — Saved Notifications", md_entry)
+    if is_parts_msg(record):
+        append_markdown(PARTS_MD_PATH, "Parts & Laptop Steals — Saved Notifications", md_entry)
     if is_yt_radar_msg(record):
         append_markdown(YT_MD_PATH, "DACH YouTube Radar — Saved Notifications", md_entry)
 
@@ -185,6 +194,8 @@ def pick_icon(record: dict[str, Any]) -> str:
     title_low = record.get("title", "").lower()
     if is_nikon_msg(record) or "camera" in tags:
         return "camera-photo"
+    if is_parts_msg(record) or "computer" in tags:
+        return "computer"
     if is_yt_radar_msg(record) or "tv" in tags:
         return "video-x-generic"
     if tags & {"warning", "rotating_light", "x", "skull"} or "failed" in title_low or "error" in title_low:
@@ -305,6 +316,8 @@ def run_history(args: argparse.Namespace) -> int:
             continue
         if args.nikon and not is_nikon_msg(rec):
             continue
+        if args.parts and not is_parts_msg(rec):
+            continue
         if args.yt and not is_yt_radar_msg(rec):
             continue
         if args.grep:
@@ -343,6 +356,7 @@ def main() -> int:
     parser.add_argument("--history", action="store_true", help="Print saved notifications instead of listening")
     parser.add_argument("-n", "--limit", type=int, default=15, help="Number of recent notifications to show (0 = all)")
     parser.add_argument("--nikon", action="store_true", help="Filter for Nikon 1 deal notifications")
+    parser.add_argument("--parts", action="store_true", help="Filter for Parts & Laptop deal notifications")
     parser.add_argument("--yt", action="store_true", help="Filter for DACH YouTube Radar notifications")
     parser.add_argument("--grep", default="", help="Case-insensitive text filter for --history")
     parser.add_argument("--json", action="store_true", help="Output JSON array in --history mode")

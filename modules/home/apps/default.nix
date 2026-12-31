@@ -13,7 +13,7 @@
     ./flatpak-auto-update.nix
     ./employment-mail
     ./yt-radar.nix
-    ./nikon-deals.nix
+    ./deal-hunter
     ./paisa.nix
     ./omniroute
     ./chinese365

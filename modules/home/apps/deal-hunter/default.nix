@@ -8,20 +8,23 @@ let
     ps.beautifulsoup4
   ]);
 
-  nikon-deals = pkgs.writeShellApplication {
-    name = "nikon-deals";
+  dealHunterSrc = pkgs.runCommand "deal-hunter-src" { } ''
+    mkdir -p $out/lib/deal-hunter/profiles
+    cp ${./common.py} $out/lib/deal-hunter/common.py
+    cp ${./engine.py} $out/lib/deal-hunter/engine.py
+    cp ${./profiles/__init__.py} $out/lib/deal-hunter/profiles/__init__.py
+    cp ${./profiles/nikon.py} $out/lib/deal-hunter/profiles/nikon.py
+    cp ${./profiles/parts.py} $out/lib/deal-hunter/profiles/parts.py
+  '';
+
+  deal-hunter = pkgs.writeShellApplication {
+    name = "deal-hunter";
     runtimeInputs = [
       pythonEnv
       pkgs.nodejs
       pkgs.coreutils
     ];
     text = ''
-      SCRIPT="$HOME/Projects/nikon-deals/hunt.py"
-      if [ ! -f "$SCRIPT" ]; then
-        echo "Error: Could not find $SCRIPT" >&2
-        exit 1
-      fi
-
       if [ -r "${ntfyEnvFile}" ]; then
         while IFS='=' read -r k v || [ -n "$k" ]; do
           k="''${k%$'\r'}"
@@ -49,21 +52,29 @@ let
         done < "${ntfyEnvFile}"
       fi
 
-      exec python3 "$SCRIPT" "$@"
+      exec python3 ${dealHunterSrc}/lib/deal-hunter/engine.py "$@"
     '';
   };
 
-  nikon-deals-sweep = pkgs.writeShellApplication {
-    name = "nikon-deals-sweep";
+  deal-hunter-sweep = pkgs.writeShellApplication {
+    name = "deal-hunter-sweep";
     runtimeInputs = [
-      nikon-deals
+      deal-hunter
+      pkgs.gnugrep
       pkgs.gnused
       pkgs.libnotify
       pkgs.systemd
       pkgs.coreutils
     ];
     text = ''
-      OUTPUT="$(nikon-deals "$@")"
+      PROFILE="''${1:-}"
+      if [ -z "$PROFILE" ]; then
+        echo "Usage: deal-hunter-sweep <profile> [args...]" >&2
+        exit 1
+      fi
+      shift
+
+      OUTPUT="$(deal-hunter "$PROFILE" "$@")"
       printf '%s\n' "$OUTPUT"
 
       NEW_COUNT="$(printf '%s\n' "$OUTPUT" | sed -nE 's/^## New Bargains & Price Drops \(([0-9]+)\)$/\1/p; T; q' || true)"
@@ -74,27 +85,64 @@ let
           HAS_NTFY=1
         fi
         if [ "$HAS_NTFY" -eq 0 ] || ! systemctl --user is-active --quiet ntfy-listener.service 2>/dev/null; then
-          DATA_DIR="''${XDG_DATA_HOME:-$HOME/.local/share}/nikon-deals"
+          case "$PROFILE" in
+            nikon)
+              DATA_SUBDIR="nikon-deals"
+              ICON="camera-photo"
+              TITLE="Nikon 1 Deals"
+              ;;
+            parts)
+              DATA_SUBDIR="parts-deals"
+              ICON="computer"
+              TITLE="Parts/Laptop Steals"
+              ;;
+            *)
+              DATA_SUBDIR="''${PROFILE}-deals"
+              ICON="dialog-information"
+              TITLE="Deal Hunter ($PROFILE)"
+              ;;
+          esac
+          DATA_DIR="''${XDG_DATA_HOME:-$HOME/.local/share}/$DATA_SUBDIR"
           mkdir -p "$DATA_DIR"
           {
-            printf '## %s — Nikon 1 Deals: %s new EU bargain(s)\n\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$NEW_COUNT"
+            printf '## %s — %s: %s new bargain(s)\n\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$TITLE" "$NEW_COUNT"
             printf '%s\n\n' "$OUTPUT"
           } >> "$DATA_DIR/notifications.md"
-          notify-send -i camera-photo "Nikon 1 Deals" "$NEW_COUNT new EU bargain(s) found — saved to ~/.local/share/nikon-deals/notifications.md" || true
+          notify-send -i "$ICON" "$TITLE" "$NEW_COUNT new bargain(s) found — saved to ~/.local/share/$DATA_SUBDIR/notifications.md" || true
         fi
       fi
     '';
   };
+
+  nikon-deals = pkgs.writeShellScriptBin "nikon-deals" ''
+    exec ${deal-hunter}/bin/deal-hunter nikon "$@"
+  '';
+
+  nikon-deals-sweep = pkgs.writeShellScriptBin "nikon-deals-sweep" ''
+    exec ${deal-hunter-sweep}/bin/deal-hunter-sweep nikon "$@"
+  '';
+
+  parts-deals = pkgs.writeShellScriptBin "parts-deals" ''
+    exec ${deal-hunter}/bin/deal-hunter parts "$@"
+  '';
+
+  parts-deals-sweep = pkgs.writeShellScriptBin "parts-deals-sweep" ''
+    exec ${deal-hunter-sweep}/bin/deal-hunter-sweep parts "$@"
+  '';
 in
 {
   home.packages = [
+    deal-hunter
+    deal-hunter-sweep
     nikon-deals
     nikon-deals-sweep
+    parts-deals
+    parts-deals-sweep
   ];
 
   systemd.user.services.nikon-deals-fast = {
     Unit = {
-      Description = "Nikon 1 Deal Hunter (Free EU Classifieds Sweep)";
+      Description = "Deal Hunter: Nikon 1 (Free EU Classifieds Sweep)";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
@@ -117,7 +165,7 @@ in
 
   systemd.user.services.nikon-deals-full = {
     Unit = {
-      Description = "Nikon 1 Deal Hunter (Full Pan-EU Sweep)";
+      Description = "Deal Hunter: Nikon 1 (Full Pan-EU Sweep)";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
@@ -134,6 +182,29 @@ in
       OnCalendar = "*-*-* 08:30:00";
       Persistent = true;
       RandomizedDelaySec = "5min";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
+  systemd.user.services.parts-deals-fast = {
+    Unit = {
+      Description = "Deal Hunter: Strict DDR4 SO-DIMM / NVMe / Broken Business Laptop Sniper";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+    };
+    Service = {
+      Type = "oneshot";
+      ExecStart = "${parts-deals-sweep}/bin/parts-deals-sweep --free-only";
+      Nice = 19;
+    };
+  };
+
+  systemd.user.timers.parts-deals-fast = {
+    Unit.Description = "Run strict parts & harvestable laptop sniper every 15 minutes";
+    Timer = {
+      OnCalendar = "*-*-* *:07/15:00";
+      Persistent = true;
+      RandomizedDelaySec = "1min";
     };
     Install.WantedBy = [ "timers.target" ];
   };
