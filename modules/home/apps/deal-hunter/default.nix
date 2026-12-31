@@ -188,7 +188,7 @@ in
 
   systemd.user.services.parts-deals-fast = {
     Unit = {
-      Description = "Deal Hunter: Strict DDR4 SO-DIMM / NVMe / Broken Business Laptop Sniper";
+      Description = "Deal Hunter: EU RAM (DDR4/DDR5/ECC), OEM/2230/PLP SSDs, 1L Mini PCs & Harvestable Laptops";
       After = [ "network-online.target" ];
       Wants = [ "network-online.target" ];
     };
@@ -200,7 +200,7 @@ in
   };
 
   systemd.user.timers.parts-deals-fast = {
-    Unit.Description = "Run strict parts & harvestable laptop sniper every 10 minutes";
+    Unit.Description = "Run EU RAM/SSD/Mini-PC/laptop parts sniper every 10 minutes";
     Timer = {
       OnCalendar = "*-*-* *:05/10:00";
       Persistent = true;
