@@ -154,9 +154,9 @@ in
   };
 
   systemd.user.timers.nikon-deals-fast = {
-    Unit.Description = "Run free EU Nikon 1 classifieds sweep every 15 minutes";
+    Unit.Description = "Run free EU Nikon 1 classifieds sweep every 10 minutes";
     Timer = {
-      OnCalendar = "*-*-* *:00/15:00";
+      OnCalendar = "*-*-* *:00/10:00";
       Persistent = true;
       RandomizedDelaySec = "1min";
     };
@@ -200,9 +200,9 @@ in
   };
 
   systemd.user.timers.parts-deals-fast = {
-    Unit.Description = "Run strict parts & harvestable laptop sniper every 15 minutes";
+    Unit.Description = "Run strict parts & harvestable laptop sniper every 10 minutes";
     Timer = {
-      OnCalendar = "*-*-* *:07/15:00";
+      OnCalendar = "*-*-* *:05/10:00";
       Persistent = true;
       RandomizedDelaySec = "1min";
     };
