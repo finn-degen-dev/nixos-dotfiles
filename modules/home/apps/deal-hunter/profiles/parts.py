@@ -85,14 +85,29 @@ WANTED_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Bait "ab 15 €" / per-unit menu ads where the headline price is only for the cheapest single item
+RESERVED_OR_SOLD_RE = re.compile(
+    r"\b(reserviert|gereserveerd|reserved|verkauft|verkocht|sold|vendu)\b",
+    re.IGNORECASE,
+)
+
+# Bait "ab 15 €" / per-unit / multi-capacity menu ads
 BAIT_MENU_RE = re.compile(
     r"("
-    r"\bab\s+\d+\s*€|\bje\s+\d+\s*€|\bjeweils\s+\d+\s*€|\bpro\s+st[üu]ck\b|\bst[üu]ckpreis\b|"
+    r"\bab\s+\d+\s*€|\bje\s+\d+\s*€|\bjeweils\s+\d+\s*€|"
+    r"\b(?:pro|je)\s+(?:st[üu]ck|riegel|modul|stick|ssd|festplatte)\b|\bst[üu]ckpreis\b|"
+    r"\bpreis\s+(?:pro|je|gilt\s+f[üu]r\s+(?:1|ein\w*)|f[üu]r\s+(?:1|ein\w*))\b|"
     r"\bper\s+stuk\b|\bprijs\s+per\s+stuk\b|\bpar\s+pi[èe]ce\b|\bverschiedene\b|\bauswahl\b|"
     r"\b\d+\s*gb\s*/\s*\d+\s*gb\b|\b\d{3}\s*[-–/]\s*\d{3}\s*gb\b|"
+    r"\b(?:4|8|16|32|64)\s*/\s*(?:8|16|32|64)(?:\s*/\s*(?:16|32|64))?\s*gb\b|"
+    r"\b(?:128|256|512)\s*/\s*(?:256|512|1000|1024)\s*gb\b|"
     r"\bsata\b.*\bnvme\b|\bnvme\b.*\bsata\b"
     r")",
+    re.IGNORECASE,
+)
+
+SSD_BRAND_RE = re.compile(
+    r"\b(samsung|crucial|sandisk|kingston|kioxia|toshiba|wd|western\s+digital|"
+    r"sk\s*hynix|hynix|micron|intel|solidigm|sabrent|lexar|corsair|patriot|adata|transcend|verbatim)\b",
     re.IGNORECASE,
 )
 
@@ -122,10 +137,15 @@ WATER_OR_FIRE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Phrases describing missing/included accessories on a whole system so they don't trip loose-part filters
+# Strip whole-system accessory/defect clauses before testing loose-part filters
 SYSTEM_ACCESSORY_PHRASE_RE = re.compile(
+    r"("
     r"\b(?:ohne|kein\w*|zonder|without|no|sans|mit|inkl\.?|met|with|\+)\s+"
-    r"(?:original\w*\s+)?(?:netzteil|ladegerät|charger|lader|voeding|adapter|akku|battery|ovp|karton|tasche|hülle|docking\w*)\b",
+    r"(?:original\w*\s+|neu\w*\s+|beleuchtet\w*\s+|deutsch\w*\s+)?"
+    r"(?:netzteil|ladegerät|charger|lader|voeding|adapter|akku|batterie|battery|"
+    r"tastatur|keyboard|ovp|karton|tasche|hülle|docking\w*|vesa\w*|halterung)\b|"
+    r"\b(?:akku|batterie|battery|tastatur|keyboard)\s+(?:defekt\w*|tot|schwach|kaputt|fehlt|klemmt)\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -134,18 +154,21 @@ COMPAT_OR_PULL_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Intentionally omits leading \b on compound-prone German/Dutch roots (Ersatznetzteil, Koelventilator, Montagehalterung)
 LOOSE_PART_ANYWHERE_RE = re.compile(
-    r"\b("
-    r"lautsprecher|speaker|lüfter|luefter|kühler|kuehler|heatsink|kühlkörper|"
-    r"bodenplatte|unterschale|unterseite|bottom\s*case|palmrest|bezel|displaydeckel|gehäuseteil|behuizing|"
-    r"blickschutz\w*|schutzfoli\w*|panzerglas|touchpad|trackpad|"
-    r"docking\w*|usb[\s-]*c\s*dock|netzteil|ladegerät|charger|voeding|oplader|"
-    r"mainboard|motherboard|systemboard|platine|flexkabel|flachbandkabel|dc[\s-]*jack|"
-    r"ersatzteil\w*|ersatzspender|ersatzteileträger|schlachtfest|teileträger|onderdelen|"
-    r"caddy|einbaurahmen|scharnier|hinge|leerkarton|karton|ovp|tasche|hülle|"
-    r"display\s+(für|fuer|14|15|13|16|17|fullhd|fhd|hd|ips|led|panel|lcd)|"
-    r"tastatur\s*/\s*defekt|tastatur\s+(für|fuer)|toetsenbord\s+voor|scherm\s+voor"
-    r")\b",
+    r"("
+    r"\blautsprecher\b|\bspeaker\b|l[üu]fter|k[üu]hler|ventilator|koeler|\bheatsink\b|k[üu]hlk[öo]rper|"
+    r"bodenplatte|unterschale|unterseite|\bbottom\s*case\b|\bpalmrest\b|\bbezel\b|displaydeckel|geh[äa]useteil|behuizing|"
+    r"blickschutz\w*|schutzfoli\w*|panzerglas|\btouchpad\b|\btrackpad\b|"
+    r"docking\w*|\busb[\s-]*c\s*dock\b|netzteil|ladeger[äa]t|\bcharger\b|\bvoeding\b|\boplader\b|"
+    r"\bmainboard\b|\bmotherboard\b|\bsystemboard\b|\bplatine\b|flexkabel|flachbandkabel|\bdc[\s-]*jack\b|"
+    r"ersatzteil\w*|ersatzspender|ersatzteiletr[äa]ger|schlachtfest|teiletr[äa]ger|\bonderdelen\b|"
+    r"\bcaddy\b|einbaurahmen|\bscharnier\b|\bhinge\b|leerkarton|\bkarton\b|\bovp\b|\btasche\b|\bh[üu]lle\b|"
+    r"\bvesa\b|halterung|muurbeugel|\bbeugel\b|ophangsysteem|\bmount\b|\bbracket\b|standfu[ßs]|standaard|"
+    r"\briser\b|\bkaart\b|\bfru\s+[0-9a-z]{5,}\b|slotblende|\bbaffle\b|\bantenne\b|\bantenna\b|"
+    r"\bakku\b|\bbatterie\b|\bbattery\b|\btastatur\b|\bkeyboard\b|\btoetsenbord\b|"
+    r"\bdisplay\s+(?:f[üu]r|14|15|13|16|17|fullhd|fhd|hd|ips|led|panel|lcd)\b|\bscherm\s+voor\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -270,7 +293,7 @@ SODIMM_EXPLICIT_RE = re.compile(
     r"("
     r"\bso[\s-]*dimm\b|\bsodimm\b|\b260[\s-]*pin\b|\b262[\s-]*pin\b|"
     r"\blaptop[\s-]*(?:ram|arbeitsspeicher|speicher)\b|\bnotebook[\s-]*(?:ram|arbeitsspeicher|speicher)\b|"
-    r"\b(?:ram|arbeitsspeicher|speicher)\s+(?:aus|für|fuer)\s+(?:laptop|notebook|thinkpad|imac|mac\s*mini|mini\s*pc)\b|"
+    r"\b(?:ram|arbeitsspeicher|speicher)\s+(?:aus|für|fuer)\s+(?:laptop|notebook|thinkpad|imac|mac\s*mini|mini\s*pc|nitro|legion)\b|"
     r"\bimac\s*(?:ram|arbeitsspeicher|speicher)\b|\bpc[45]-\d{4}[a-z]*-?s[a-z0-9]*\b|"
     r"\bm471a\w*\b|\bm425r\w*\b|\bhma(?:81|82|a4)gs6\w*\b|\bhmcg(?:66|78|88)\w*\b|"
     r"\bmta(?:8|16)atf\w+hz\w*\b|\bmtc\d+c\w+s1sc\w*\b|\bct\d+g(?:4sf|48c\d+s5|56c\d+s5)\w*\b|"
@@ -281,6 +304,17 @@ SODIMM_EXPLICIT_RE = re.compile(
 
 JEDEC_AMBIGUOUS_RE = re.compile(
     r"\bpc[45]-(?:2133|2400|2666|2933|3200|4800|5600|6400)[a-z]*\b",
+    re.IGNORECASE,
+)
+
+UPGRADE_CLAUSE_RE = re.compile(
+    r"\b(?:aufger[üu]stet|geupgradet|erweitert|getauscht|ersetzt|upgraded|replaced|verbaut)\s+"
+    r"(?:auf|mit|durch|gegen|to|with)\s+(?:ein\w*\s+)?(?:\d+\s*[x×]\s*)?\d+\s*(?:gb|tb)\b",
+    re.IGNORECASE,
+)
+
+TBW_WRITTEN_RE = re.compile(
+    r"(?:\b\d+[.,]?\d*\s*tbw\b|\bnur\s+\d+[.,]?\d*\s*tb\b|\b\d+[.,]?\d*\s*tb\s+(?:geschrieben|written|geschr)\w*\b)",
     re.IGNORECASE,
 )
 
@@ -302,7 +336,7 @@ ENTERPRISE_SSD_MODEL_RE = re.compile(
 )
 
 ODD_ENTERPRISE_CAP_RE = re.compile(
-    r"\b(480\s*gb|960\s*gb|1[.,]92\s*tb|1920\s*gb|3[.,]84\s*tb|3840\s*gb|7[.,]68\s*tb|7680\s*gb)\b",
+    r"(?<![0-9.,])(480\s*gb|960\s*gb|1[.,]92\s*tb|1920\s*gb|3[.,]84\s*tb|3840\s*gb|7[.,]68\s*tb|7680\s*gb)\b",
     re.IGNORECASE,
 )
 
@@ -398,24 +432,41 @@ def _extract_ram_lot(text: str) -> tuple[int, int] | None:
     return None
 
 
-def _infer_ssd_gb(text: str) -> int | None:
-    if re.search(r"\b(7[.,]68\s*tb|7680\s*gb|7t68)\b", text, re.I):
+def _parse_ram_capacity_gb(source: str) -> tuple[int | None, bool]:
+    """Return (total_gb, is_2x8_kit) from a single text scope without cross-contaminating title/description."""
+    if re.search(r"\b2\s*[x×]\s*(?:\w+\s+){0,1}32\s*gb\b|(?<![0-9.,])64\s*gb\b", source, re.I):
+        return 64, False
+    if re.search(r"\b2\s*[x×]\s*(?:\w+\s+){0,1}16\s*gb\b|(?<![0-9.,])32\s*gb\b", source, re.I):
+        return 32, False
+    if re.search(r"\b2\s*[x×]\s*(?:\w+\s+){0,1}8\s*gb\b", source, re.I):
+        return 16, True
+    if re.search(r"(?<![0-9.,])16\s*gb\b", source, re.I):
+        return 16, False
+    if re.search(r"(?<![0-9.,])8\s*gb\b", source, re.I):
+        return 8, False
+    oem_gb = _infer_ram_stick_gb_from_oem(source)
+    return oem_gb, False
+
+
+def _infer_ssd_gb_from_scope(source: str) -> int | None:
+    cleaned = TBW_WRITTEN_RE.sub(" ", source)
+    if re.search(r"(?<![0-9.,])(7[.,]68\s*tb|7680\s*gb|7t68)\b", cleaned, re.I):
         return 7680
-    if re.search(r"\b(3[.,]84\s*tb|3840\s*gb|3t84|3t8)\b", text, re.I):
+    if re.search(r"(?<![0-9.,])(3[.,]84\s*tb|3840\s*gb|3t84|3t8)\b", cleaned, re.I):
         return 3840
-    if re.search(r"\b(1[.,]92\s*tb|1920\s*gb|1t92|1t9)\b", text, re.I):
+    if re.search(r"(?<![0-9.,])(1[.,]92\s*tb|1920\s*gb|1t92|1t9)\b", cleaned, re.I):
         return 1920
-    if re.search(r"\b(2\s*tb|2000\s*gb|2048\s*gb|2t0)\b", text, re.I):
+    if re.search(r"(?<![0-9.,])(2\s*tb|2000\s*gb|2048\s*gb|2t0)\b", cleaned, re.I):
         return 2000
-    if re.search(r"\b(1\s*tb|1000\s*gb|1024\s*gb|1t0)\b", text, re.I):
+    if re.search(r"(?<![0-9.,])(1\s*tb|1000\s*gb|1024\s*gb|1t0)\b", cleaned, re.I):
         return 1000
-    if re.search(r"\b960\s*gb\b|mz7l[h3]960", text, re.I):
+    if re.search(r"(?<![0-9.,])960\s*gb\b|mz7l[h3]960", cleaned, re.I):
         return 960
-    if re.search(r"\b(500\s*gb|512\s*gb)\b|(?:mzvl[qb24]|mz9lq)512", text, re.I):
+    if re.search(r"(?<![0-9.,])(500\s*gb|512\s*gb)\b|(?:mzvl[qb24]|mz9lq)512", cleaned, re.I):
         return 512
-    if re.search(r"\b480\s*gb\b|mz7l[h3]480", text, re.I):
+    if re.search(r"(?<![0-9.,])480\s*gb\b|mz7l[h3]480", cleaned, re.I):
         return 480
-    if re.search(r"\b(250\s*gb|256\s*gb)\b|(?:mzvl[qb24]|mz9lq)256", text, re.I):
+    if re.search(r"(?<![0-9.,])(250\s*gb|256\s*gb)\b|(?:mzvl[qb24]|mz9lq)256", cleaned, re.I):
         return 256
     return None
 
@@ -429,6 +480,15 @@ def _extract_ssd_lot_count(text: str) -> int:
     return 1
 
 
+def _is_multi_brand_ssd_menu(title: str) -> bool:
+    brands = {m.group(1).lower().replace("western digital", "wd").replace("sk hynix", "hynix") for m in SSD_BRAND_RE.finditer(title)}
+    if len(brands) >= 2:
+        return True
+    if len(re.findall(r"(?<![0-9.,])(?:256|512|480|960)\s*gb|(?<![0-9.,])[12]\s*tb\b", title, re.I)) >= 2 and "," in title:
+        return True
+    return False
+
+
 def classify_parts(item: Listing) -> tuple[bool, str]:
     ok_eu, eu_reason = is_eu_listing(item)
     if not ok_eu:
@@ -436,17 +496,23 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
         return False, eu_reason
 
     title = item.title or ""
-    text = f"{title} {item.description}".strip()
+    desc = item.description or ""
+    text = f"{title} {desc}".strip()
+    text_with_url = f"{text} {item.url}"
 
     if WANTED_RE.search(title):
         item.reject_reason = "wanted ad"
+        return False, item.reject_reason
+    if RESERVED_OR_SOLD_RE.search(title):
+        item.reject_reason = "reserved / sold"
         return False, item.reject_reason
     if item.price_eur is None or item.price_eur < 5.0:
         item.reject_reason = "VB / placeholder (<€5)"
         return False, item.reject_reason
 
     subject_title = COMPAT_OR_PULL_CLAUSE_RE.sub("", title).strip() or title
-    cleaned_host_title = SYSTEM_ACCESSORY_PHRASE_RE.sub(" ", title)
+    cleaned_host_title = SYSTEM_ACCESSORY_PHRASE_RE.sub(" ", subject_title)
+    desc_clean = UPGRADE_CLAUSE_RE.sub(" ", desc)
 
     has_host_in_subject = bool(
         SOCKETED_BUSINESS_LAPTOP_RE.search(subject_title)
@@ -469,7 +535,7 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
         and not is_whole_apple_desktop
         and ECC_RDIMM_SIGNAL_RE.search(text)
         and DDR4_SIGNAL_RE.search(text)
-        and not re.search(r"\b(ddr3|ddr3l|pc3|ddr5|pc5|udimm|u-dimm|so[\s-]*dimm|sodimm)\b", text, re.I)
+        and not re.search(r"\b(ddr3|ddr3l|pc3|ddr5|pc5|udimm|u-dimm|so[\s-]*dimm|sodimm)\b", text_with_url, re.I)
     ):
         if BARE_PART_BROKEN_RE.search(text):
             item.reject_reason = "broken bare ECC RAM"
@@ -478,7 +544,7 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
             item.reject_reason = "multi-option ECC menu listing (ab/je €)"
             return False, item.reject_reason
 
-        lot = _extract_ram_lot(title) or _extract_ram_lot(text)
+        lot = _extract_ram_lot(title)
         if lot:
             cnt, stick_gb = lot
             total_gb = cnt * stick_gb
@@ -489,11 +555,14 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
             item.reject_reason = "small ECC lot (<64GB)"
             return False, item.reject_reason
 
-        stick_gb = _infer_ram_stick_gb_from_oem(text)
-        if re.search(r"\b64\s*gb\b", text, re.I) or stick_gb == 64:
+        cap_gb, _ = _parse_ram_capacity_gb(title)
+        if cap_gb is None:
+            cap_gb, _ = _parse_ram_capacity_gb(desc_clean)
+
+        if cap_gb == 64:
             item.notes.append("🖥️ 64GB ECC RDIMM")
             return _finalize_price(item, "64GB DDR4 ECC RDIMM", SHIPPING_PART_EUR)
-        if re.search(r"\b32\s*gb\b", text, re.I) or stick_gb == 32:
+        if cap_gb == 32:
             item.notes.append("🖥️ 32GB ECC RDIMM")
             return _finalize_price(item, "32GB DDR4 ECC RDIMM", SHIPPING_PART_EUR)
 
@@ -506,7 +575,7 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
     is_ddr5_sodimm = bool(
         DDR5_SIGNAL_RE.search(text)
         and (SODIMM_EXPLICIT_RE.search(text) or JEDEC_AMBIGUOUS_RE.search(text))
-        and not DESKTOP_RAM_RE.search(text)
+        and not DESKTOP_RAM_RE.search(text_with_url)
         and not ECC_RDIMM_SIGNAL_RE.search(text)
     )
     if is_ddr5_sodimm and not has_host_in_subject and not is_whole_apple_desktop:
@@ -517,13 +586,12 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
             item.reject_reason = "multi-option DDR5 menu listing (ab/je €)"
             return False, item.reject_reason
 
-        ambiguous_ff = not bool(SODIMM_EXPLICIT_RE.search(text))
-        if ambiguous_ff:
+        if not SODIMM_EXPLICIT_RE.search(text):
             item.notes.append("⚠️ verify SO-DIMM in photo")
         elif not re.search(r"\bso[\s-]*dimm\b|\bsodimm\b", text, re.I):
             item.notes.append("🏷️ OEM DDR5 SO-DIMM")
 
-        lot = _extract_ram_lot(title) or _extract_ram_lot(text)
+        lot = _extract_ram_lot(title)
         if lot and lot[0] >= 3:
             cnt, stick_gb = lot
             total_gb = cnt * stick_gb
@@ -532,14 +600,17 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
                 limit = min(220.0, total_gb * 1.70)
                 return _finalize_price(item, f"Bulk DDR5 SO-DIMM Lot ({total_gb}GB)", SHIPPING_PART_EUR, limit)
 
-        oem_gb = _infer_ram_stick_gb_from_oem(text)
-        if re.search(r"\b64\s*gb\b|\b2\s*[x×]\s*32\s*gb\b", text, re.I):
+        cap_gb, is_2x8 = _parse_ram_capacity_gb(title)
+        if cap_gb is None:
+            cap_gb, is_2x8 = _parse_ram_capacity_gb(desc_clean)
+
+        if cap_gb == 64:
             cat = "64GB DDR5 SO-DIMM (2x32GB)"
-        elif re.search(r"\b32\s*gb\b|\b2\s*[x×]\s*16\s*gb\b", text, re.I) or oem_gb == 32:
+        elif cap_gb == 32:
             cat = "32GB DDR5 SO-DIMM (1x32GB / 2x16GB)"
-        elif re.search(r"\b2\s*[x×]\s*(?:\w+\s+){0,1}8\s*gb\b", text, re.I):
+        elif cap_gb == 16 and is_2x8:
             cat = "16GB DDR5 SO-DIMM (2x8GB kit)"
-        elif re.search(r"\b16\s*gb\b", text, re.I) or oem_gb == 16:
+        elif cap_gb == 16:
             cat = "16GB DDR5 SO-DIMM (single stick)"
         else:
             item.reject_reason = "DDR5 SO-DIMM <16GB or unclear capacity"
@@ -559,7 +630,7 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
     is_ddr4_sodimm = bool(
         (DDR4_SIGNAL_RE.search(text) or is_imac_ddr4)
         and (SODIMM_EXPLICIT_RE.search(text) or JEDEC_AMBIGUOUS_RE.search(text) or is_imac_ddr4)
-        and not DESKTOP_RAM_RE.search(text)
+        and not DESKTOP_RAM_RE.search(text_with_url)
         and not ECC_RDIMM_SIGNAL_RE.search(text)
         and not DDR5_SIGNAL_RE.search(text)
     )
@@ -588,7 +659,7 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
         elif not re.search(r"\bso[\s-]*dimm\b|\bsodimm\b", text, re.I):
             item.notes.append("🏷️ OEM label match")
 
-        lot = _extract_ram_lot(title) or _extract_ram_lot(text)
+        lot = _extract_ram_lot(title)
         if lot and lot[0] >= 3:
             cnt, stick_gb = lot
             total_gb = cnt * stick_gb
@@ -597,14 +668,17 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
                 limit = min(200.0, total_gb * 1.65)
                 return _finalize_price(item, f"Bulk DDR4 SO-DIMM Lot ({total_gb}GB)", SHIPPING_PART_EUR, limit)
 
-        oem_gb = _infer_ram_stick_gb_from_oem(text)
-        if re.search(r"\b64\s*gb\b|\b2\s*[x×]\s*32\s*gb\b", text, re.I):
+        cap_gb, _ = _parse_ram_capacity_gb(title)
+        if cap_gb is None:
+            cap_gb, _ = _parse_ram_capacity_gb(desc_clean)
+
+        if cap_gb == 64:
             cat = "64GB DDR4 SO-DIMM (2x32GB)"
-        elif re.search(r"\b32\s*gb\b|\b2\s*[x×]\s*16\s*gb\b", text, re.I) or oem_gb == 32:
+        elif cap_gb == 32:
             cat = "32GB DDR4 SO-DIMM (1x32GB / 2x16GB)"
-        elif re.search(r"\b16\s*gb\b|\b2\s*[x×]\s*8\s*gb\b", text, re.I) or oem_gb == 16:
+        elif cap_gb == 16:
             cat = "16GB DDR4 SO-DIMM (or 2x8GB)"
-        elif re.search(r"\b8\s*gb\b", text, re.I) or oem_gb == 8:
+        elif cap_gb == 8:
             cat = "8GB DDR4 SO-DIMM (single stick)"
         else:
             item.reject_reason = "RAM <8GB or unclear capacity"
@@ -617,21 +691,21 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
     # 4. Enterprise PLP SSDs (SATA / U.2 / M.2 22110)
     # ------------------------------------------------------------------
     is_ent_ssd = bool(
-        ENTERPRISE_SSD_MODEL_RE.search(text)
-        or (ODD_ENTERPRISE_CAP_RE.search(text) and ENTERPRISE_CONTEXT_RE.search(text))
+        ENTERPRISE_SSD_MODEL_RE.search(subject_title)
+        or (ODD_ENTERPRISE_CAP_RE.search(subject_title) and ENTERPRISE_CONTEXT_RE.search(text))
     )
     if is_ent_ssd and not has_host_in_subject and not LOOSE_PART_ANYWHERE_RE.search(cleaned_host_title):
         if BARE_PART_BROKEN_RE.search(text):
             item.reject_reason = "broken enterprise SSD"
             return False, item.reject_reason
-        if BAIT_MENU_RE.search(text):
+        if BAIT_MENU_RE.search(text) or _is_multi_brand_ssd_menu(title):
             item.reject_reason = "multi-option enterprise SSD menu"
             return False, item.reject_reason
         if re.search(r"\b(gehäuse|enclosure|adapter|kühlkörper|heatsink|caddy|rahmen)\b", title, re.I):
             item.reject_reason = "SSD enclosure/adapter/caddy"
             return False, item.reject_reason
 
-        cap_gb = _infer_ssd_gb(text)
+        cap_gb = _infer_ssd_gb_from_scope(title) or _infer_ssd_gb_from_scope(desc_clean)
         ent_map = {
             7680: "7.68TB Enterprise PLP SSD",
             3840: "3.84TB Enterprise PLP SSD",
@@ -659,7 +733,7 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
         and not re.search(r"\b(ssd|nvme|2230|m\.?2|festplatte|speicher)\b", title, re.I)
     )
     if (
-        NVME_SIGNAL_RE.search(text)
+        NVME_SIGNAL_RE.search(title)
         and not has_host_in_subject
         and not is_whole_console
         and not LOOSE_PART_ANYWHERE_RE.search(cleaned_host_title)
@@ -670,15 +744,15 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
         if BARE_PART_BROKEN_RE.search(text):
             item.reject_reason = "broken bare SSD"
             return False, item.reject_reason
-        if BAIT_MENU_RE.search(text):
-            item.reject_reason = "multi-option SSD menu listing (ab/je €)"
+        if BAIT_MENU_RE.search(text) or _is_multi_brand_ssd_menu(title):
+            item.reject_reason = "multi-option SSD menu listing (ab/je/multi-brand)"
             return False, item.reject_reason
         if re.search(r"\b(gehäuse|enclosure|adapter|usb[\s-]*c|kühlkörper|heatsink|caddy|dock)\b", title, re.I):
             item.reject_reason = "SSD enclosure/adapter"
             return False, item.reject_reason
 
-        cap_gb = _infer_ssd_gb(text)
-        is_2230 = bool(NVME_2230_RE.search(text))
+        cap_gb = _infer_ssd_gb_from_scope(title) or _infer_ssd_gb_from_scope(desc_clean)
+        is_2230 = bool(NVME_2230_RE.search(text)) and not bool(re.search(r"\b(2242|2280|22110)\b", text, re.I))
         if is_2230:
             ssd_map = {
                 2000: "2TB M.2 2230 NVMe SSD",
@@ -714,20 +788,21 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
 
     # ------------------------------------------------------------------
     # 6. Harvestable Hosts: 1L Mini PCs, Dead Gaming Laptops & Business Laptops
+    #    All host model checks run against subject_title (before für/voor/for/aus)
     # ------------------------------------------------------------------
     if LOOSE_PART_ANYWHERE_RE.search(cleaned_host_title):
-        item.reject_reason = "loose spare part / shell / standalone PSU"
+        item.reject_reason = "loose spare part / mount / fan / battery / keyboard / PSU"
         return False, item.reject_reason
 
     missing_psu = bool(re.search(r"\b(ohne\s*netzteil|zonder\s*(?:lader|voeding|adapter)|no\s*(?:charger|psu))\b", text, re.I))
 
     # 6A. 1L Business Mini PCs (PCIe-slot M720q/M920q/P330 & standard DDR4+NVMe Minis)
-    if PCIE_TINY_RE.search(text) or OTHER_MINI_PC_RE.search(text):
+    if PCIE_TINY_RE.search(subject_title) or OTHER_MINI_PC_RE.search(subject_title):
         if WATER_OR_FIRE_RE.search(text):
             item.reject_reason = "liquid/fire damaged Mini PC"
             return False, item.reject_reason
 
-        is_pcie_tiny = bool(PCIE_TINY_RE.search(text))
+        is_pcie_tiny = bool(PCIE_TINY_RE.search(subject_title))
         is_stripped = bool(STRIPPED_OR_TRASH_RE.search(text))
 
         if is_pcie_tiny:
@@ -745,6 +820,9 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
         if is_stripped:
             item.reject_reason = "stripped Mini PC (no RAM/SSD)"
             return False, item.reject_reason
+        if re.search(r"\bnuc\b.*\bkit\b", subject_title, re.I) and not re.search(r"\b(8\s*gb|16\s*gb|32\s*gb|ssd|nvme|m\.?2|ram)\b", text, re.I):
+            item.reject_reason = "Intel NUC barebone kit (no RAM/SSD mentioned)"
+            return False, item.reject_reason
         if re.search(r"\b(ddr3|pc3|i[357][\s-]*[2-5]\d{3})\b", text, re.I):
             item.reject_reason = "pre-DDR4 Mini PC"
             return False, item.reject_reason
@@ -757,7 +835,7 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
         return _finalize_price(item, cat, SHIPPING_HOST_EUR)
 
     # 6B. Dead / Broken 2019-2023 Gaming Laptops (high-value RAM + NVMe + panel + brick harvest)
-    if GAMING_LAPTOP_RE.search(text):
+    if GAMING_LAPTOP_RE.search(subject_title):
         if STRIPPED_OR_TRASH_RE.search(text):
             item.reject_reason = "stripped or liquid-damaged gaming laptop"
             return False, item.reject_reason
@@ -785,12 +863,12 @@ def classify_parts(item: Listing) -> tuple[bool, str]:
         item.reject_reason = "soldered RAM or pre-DDR4 generation"
         return False, item.reject_reason
 
-    is_biz = bool(SOCKETED_BUSINESS_LAPTOP_RE.search(text))
-    is_mod_cpu = bool(MODERN_CPU_LAPTOP_RE.search(text))
+    is_biz = bool(SOCKETED_BUSINESS_LAPTOP_RE.search(subject_title))
+    is_mod_cpu = bool(MODERN_CPU_LAPTOP_RE.search(subject_title))
     is_broken = bool(LAPTOP_DEFECT_RE.search(text))
     has_high_ram = bool(re.search(r"\b(16|20|24|32)\s*gb\b", text, re.I))
 
-    if not (is_biz or (is_mod_cpu and WHOLE_LAPTOP_WORD_RE.search(text))):
+    if not (is_biz or (is_mod_cpu and WHOLE_LAPTOP_WORD_RE.search(subject_title))):
         item.reject_reason = "not a verified DDR4/DDR5+NVMe host"
         return False, item.reject_reason
 
