@@ -16,6 +16,7 @@ let
     cp ${./profiles/nikon.py} $out/lib/deal-hunter/profiles/nikon.py
     cp ${./profiles/parts.py} $out/lib/deal-hunter/profiles/parts.py
     cp ${./profiles/sata_usb.py} $out/lib/deal-hunter/profiles/sata_usb.py
+    cp ${./profiles/sd_card.py} $out/lib/deal-hunter/profiles/sd_card.py
   '';
 
   deal-hunter = pkgs.writeShellApplication {
@@ -97,6 +98,11 @@ let
               ICON="computer"
               TITLE="Parts/Laptop Steals"
               ;;
+            sd_card)
+              DATA_SUBDIR="sd-card-deals"
+              ICON="media-flash"
+              TITLE="64GB SDXC Deals"
+              ;;
             *)
               DATA_SUBDIR="''${PROFILE}-deals"
               ICON="dialog-information"
@@ -130,6 +136,14 @@ let
   parts-deals-sweep = pkgs.writeShellScriptBin "parts-deals-sweep" ''
     exec ${deal-hunter-sweep}/bin/deal-hunter-sweep parts "$@"
   '';
+
+  sd-deals = pkgs.writeShellScriptBin "sd-deals" ''
+    exec ${deal-hunter}/bin/deal-hunter sd_card "$@"
+  '';
+
+  sd-deals-sweep = pkgs.writeShellScriptBin "sd-deals-sweep" ''
+    exec ${deal-hunter-sweep}/bin/deal-hunter-sweep sd_card "$@"
+  '';
 in
 {
   home.packages = [
@@ -139,6 +153,8 @@ in
     nikon-deals-sweep
     parts-deals
     parts-deals-sweep
+    sd-deals
+    sd-deals-sweep
   ];
 
   systemd.user.services.nikon-deals-fast = {

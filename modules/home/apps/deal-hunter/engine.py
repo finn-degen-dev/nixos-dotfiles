@@ -701,7 +701,256 @@ def fetch_vinted_direct(queries: list[str]) -> tuple[list[Listing], str]:
 
 
 # ---------------------------------------------------------------------------
-# 6. eBay EU via SerpApi REST
+# 6. Amazon EU (FREE direct HTML scrape + SerpApi engine=amazon fallback)
+# ---------------------------------------------------------------------------
+
+
+AMAZON_LANG_BY_DOMAIN: dict[str, str] = {
+    "amazon.de": "de_DE",
+    "amazon.fr": "fr_FR",
+    "amazon.it": "it_IT",
+    "amazon.nl": "nl_NL",
+    "amazon.es": "es_ES",
+}
+
+
+def _parse_amazon_shipping(text: str) -> tuple[float | None, bool]:
+    low = text.lower()
+    if not low:
+        return None, False
+    is_prime_free = "prime" in low and ("gratis" in low or "kostenlos" in low or "free" in low)
+    if ("gratis" in low or "kostenlos" in low or "free" in low) and "39" not in low:
+        return 0.0, False
+    m_pre = re.search(r"(?:versand|lieferung|delivery|livraison)\s*[:\-]?\s*(\d+[.,]\d{2})\s*€", low)
+    if m_pre:
+        val, _ = parse_price(m_pre.group(1))
+        return val, False
+    m_post = re.search(r"(\d+[.,]\d{2})\s*€\s*(?:versand|lieferung|delivery|livraison)", low)
+    if m_post:
+        val, _ = parse_price(m_post.group(1))
+        return val, False
+    return None, is_prime_free
+
+
+def fetch_amazon_direct(
+    client: httpx.Client,
+    jobs: list[tuple[str, str, str, dict[str, str]]],
+    mode: str,
+    debug: bool = False,
+) -> tuple[list[Listing], str]:
+    results: list[Listing] = []
+    seen_ids: set[str] = set()
+    blocked_hits = 0
+
+    for dom, cc, q, extra in jobs:
+        lang_tag = AMAZON_LANG_BY_DOMAIN.get(dom, "de_DE").replace("_", "-")
+        headers = {
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": f"{lang_tag},{lang_tag.split('-')[0]};q=0.9,en;q=0.6",
+            "Upgrade-Insecure-Requests": "1",
+        }
+        params: dict[str, str] = {"k": q}
+        params.update(extra)
+
+        try:
+            resp = client.get(f"https://www.{dom}/s", params=params, headers=headers, timeout=20.0)
+        except Exception as exc:
+            if debug:
+                print(f"[amazon-direct:{dom}:{q}] error: {exc}", file=sys.stderr)
+            continue
+
+        body_low = resp.text.lower()
+        is_captcha = (
+            resp.status_code in (403, 429, 503)
+            or "validatecaptcha" in body_low
+            or "robot check" in body_low
+            or "api-services-support@amazon" in body_low
+        )
+        if is_captcha:
+            blocked_hits += 1
+            if debug:
+                print(f"[amazon-direct:{dom}:{q}] blocked (HTTP {resp.status_code})", file=sys.stderr)
+            if not results:
+                raise PermissionError(f"Amazon bot check / HTTP {resp.status_code}")
+            break
+
+        if resp.status_code != 200:
+            if debug:
+                print(f"[amazon-direct:{dom}:{q}] HTTP {resp.status_code}", file=sys.stderr)
+            continue
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        cards = soup.select('div[data-component-type="s-search-result"][data-asin]')
+        if not cards:
+            continue
+
+        for card in cards:
+            asin = str(card.get("data-asin") or "").strip().upper()
+            if not asin or len(asin) != 10 or asin in seen_ids:
+                continue
+            classes = card.get("class") or []
+            if "AdHolder" in classes or card.select_one(".puis-sponsored-label-text"):
+                continue
+
+            h2 = card.select_one("h2")
+            if not h2:
+                continue
+            title = h2.get_text(" ", strip=True)
+            if not title:
+                continue
+
+            card_text_low = card.get_text(" ", strip=True).lower()
+            if "derzeit nicht verfügbar" in card_text_low or "currently unavailable" in card_text_low:
+                continue
+
+            raw_p = ""
+            p_val: float | None = None
+            cur = "EUR"
+            for price_box in card.select(".a-price"):
+                box_classes = price_box.get("class") or []
+                if "a-text-price" in box_classes or price_box.get("data-a-strike") == "true":
+                    continue
+                off = price_box.select_one(".a-offscreen")
+                if not off:
+                    continue
+                cand = off.get_text(" ", strip=True)
+                if not cand or "/" in cand:
+                    continue
+                parsed_p, parsed_cur = parse_price(cand)
+                if parsed_p is not None and parsed_p > 0:
+                    raw_p, p_val, cur = cand, parsed_p, parsed_cur
+                    break
+
+            if p_val is None:
+                continue
+
+            delivery_el = card.select_one('[data-cy="delivery-recipe"]') or card.select_one(".udm-primary-delivery-message")
+            delivery_text = delivery_el.get_text(" ", strip=True) if delivery_el else ""
+            has_prime = bool(card.select_one("i.a-icon-prime, span[aria-label*='Prime'], i[aria-label*='Prime']"))
+            ship_val, prime_free_note = _parse_amazon_shipping(delivery_text)
+
+            desc_parts = [x for x in (delivery_text, "Prime" if has_prime else "", "free w/ Prime" if prime_free_note else "") if x]
+            seen_ids.add(asin)
+            results.append(
+                Listing(
+                    platform="amazon",
+                    listing_id=asin,
+                    title=title,
+                    price_eur=p_val,
+                    shipping_eur=ship_val,
+                    url=f"https://www.{dom}/dp/{asin}",
+                    location=f"{dom} (Prime)" if has_prime else dom,
+                    country=cc,
+                    description=" | ".join(desc_parts),
+                    currency=cur,
+                    raw_price=raw_p,
+                )
+            )
+        time.sleep(0.9)
+
+    if not results:
+        raise PermissionError("Amazon direct HTML returned 0 parseable results (possible bot check)")
+
+    detail = f"direct HTML (free, {len(jobs)}q, {mode})" + (f", {blocked_hits} blocked" if blocked_hits else "")
+    return results, detail
+
+
+def fetch_amazon_serpapi(
+    client: httpx.Client,
+    api_key: str,
+    jobs: list[tuple[str, str, str, dict[str, str]]],
+    mode: str,
+    debug: bool = False,
+) -> tuple[list[Listing], str]:
+    results: list[Listing] = []
+    seen_ids: set[str] = set()
+    errors = 0
+    last_err = ""
+
+    for dom, cc, q, extra in jobs:
+        params: dict[str, str] = {
+            "engine": "amazon",
+            "amazon_domain": dom,
+            "language": AMAZON_LANG_BY_DOMAIN.get(dom, "de_DE"),
+            "k": q,
+            "api_key": api_key,
+        }
+        params.update(extra)
+        try:
+            resp = client.get("https://serpapi.com/search.json", params=params, timeout=30.0)
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("error"):
+                raise RuntimeError(str(data["error"]))
+            for r in data.get("organic_results", []):
+                if r.get("sponsored"):
+                    continue
+                asin = str(r.get("asin") or "").strip().upper()
+                raw_url = str(r.get("link_clean") or r.get("link") or "")
+                lid = asin or raw_url
+                if not lid or lid in seen_ids:
+                    continue
+
+                p_val: float | None = None
+                cur = "EUR"
+                raw_p = ""
+                if isinstance(r.get("extracted_price"), (int, float)):
+                    p_val = float(r["extracted_price"])
+                    raw_p = str(r.get("price") or f"{p_val:.2f} €")
+                    _, cur = parse_price(raw_p)
+                else:
+                    raw_p = str(r.get("price") or "")
+                    p_val, cur = parse_price(raw_p)
+
+                delivery_raw = r.get("delivery") or []
+                if isinstance(delivery_raw, list):
+                    delivery_text = " ".join(str(x) for x in delivery_raw)
+                else:
+                    delivery_text = str(delivery_raw)
+                ship_val, prime_free_note = _parse_amazon_shipping(delivery_text)
+                has_prime = bool(r.get("prime"))
+
+                desc_parts = [x for x in (delivery_text, "Prime" if has_prime else "", "free w/ Prime" if prime_free_note else "") if x]
+                url = f"https://www.{dom}/dp/{asin}" if asin and len(asin) == 10 else clean_url(raw_url)
+                seen_ids.add(lid)
+                results.append(
+                    Listing(
+                        platform="amazon",
+                        listing_id=lid,
+                        title=str(r.get("title") or ""),
+                        price_eur=p_val,
+                        shipping_eur=ship_val,
+                        url=url,
+                        location=f"{dom} (Prime)" if has_prime else dom,
+                        country=cc,
+                        description=" | ".join(desc_parts),
+                        currency=cur,
+                        raw_price=raw_p,
+                    )
+                )
+        except Exception as exc:
+            errors += 1
+            msg = f"{type(exc).__name__}: {str(exc)[:80]}"
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+                try:
+                    err_body = exc.response.json().get("error", "")
+                except Exception:
+                    err_body = exc.response.text[:80]
+                msg = f"HTTP {exc.response.status_code}: {str(err_body)[:80]}"
+            last_err = msg
+            if debug:
+                print(f"[amazon-serpapi:{dom}:{q}] {msg}", file=sys.stderr)
+
+    if errors and errors == len(jobs) and not results:
+        raise RuntimeError(last_err or "all Amazon SerpApi queries failed")
+
+    note = f"SerpApi ({len(jobs)}q, {mode})" + (f", {errors} failed ({last_err})" if errors else "")
+    return results, note
+
+
+# ---------------------------------------------------------------------------
+# 7. eBay EU via SerpApi REST
 # ---------------------------------------------------------------------------
 
 
@@ -792,7 +1041,7 @@ def fetch_ebay(
 
 
 # ---------------------------------------------------------------------------
-# 7-8. Apify REST Scrapers (Vinted fallback, Subito, Leboncoin)
+# 8-9. Apify REST Scrapers (Vinted fallback, Subito, Leboncoin)
 # ---------------------------------------------------------------------------
 
 
@@ -1221,6 +1470,23 @@ def run_sweep(
                             st.detail = f"direct blocked ({str(direct_err)[:70]}); no Apify fallback"
                             statuses.append(st)
                             continue
+                elif plat == "amazon":
+                    jobs = profile.amazon_jobs.get(args.ebay_mode) or profile.amazon_jobs.get("compact") or []
+                    if not jobs:
+                        st.status, st.detail = "SKIPPED", "no Amazon jobs configured"
+                        statuses.append(st)
+                        continue
+                    try:
+                        raw_items, st.detail = fetch_amazon_direct(client, jobs, mode=args.ebay_mode, debug=args.debug)
+                    except Exception as direct_err:
+                        key = secrets.get("SERPAPI_API_KEY", "")
+                        if key and not args.free_only:
+                            raw_items, st.detail = fetch_amazon_serpapi(client, key, jobs, mode=args.ebay_mode, debug=args.debug)
+                        else:
+                            st.status = "SKIPPED"
+                            st.detail = f"direct blocked ({str(direct_err)[:70]}); {'--free-only active' if args.free_only else 'missing SERPAPI_API_KEY'}"
+                            statuses.append(st)
+                            continue
                 elif plat == "ebay":
                     jobs = profile.ebay_jobs.get(args.ebay_mode) or profile.ebay_jobs.get("compact") or []
                     if not jobs:
@@ -1336,7 +1602,7 @@ def main() -> int:
     parser.add_argument(
         "profile",
         nargs="?",
-        help="Hunt profile name (e.g. nikon, parts). Omit with --list to show installed profiles.",
+        help="Hunt profile name (e.g. nikon, parts, sd_card). Omit with --list to show installed profiles.",
     )
     parser.add_argument(
         "--list",
@@ -1362,7 +1628,7 @@ def main() -> int:
         "--ebay-mode",
         choices=("compact", "full"),
         default="compact",
-        help="SerpApi eBay job set (compact or full)",
+        help="SerpApi eBay / Amazon job set (compact or full)",
     )
     parser.add_argument(
         "--include-seen",

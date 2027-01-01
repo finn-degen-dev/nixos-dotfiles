@@ -19,6 +19,7 @@ ALL_PLATFORMS = [
     "marktplaats",
     "2dehands",
     "vinted",
+    "amazon",
     "ebay",
     "subito",
     "leboncoin",
@@ -111,6 +112,7 @@ class HuntProfile:
     adevinta_queries: list[str] = field(default_factory=list)
     vinted_queries: list[str] = field(default_factory=list)
     vinted_apify_queries: list[str] = field(default_factory=list)
+    amazon_jobs: dict[str, list[tuple[str, str, str, dict[str, str]]]] = field(default_factory=dict)
     ebay_jobs: dict[str, list[tuple[str, str, str, dict[str, str]]]] = field(default_factory=dict)
     subito_urls: list[str] = field(default_factory=list)
     leboncoin_urls: list[str] = field(default_factory=list)
@@ -216,8 +218,13 @@ def extract_any_price_from_dict(row: dict[str, Any]) -> tuple[float | None, str,
 
 
 def clean_url(url: str) -> str:
-    m = re.match(r"(https?://www\.ebay\.[a-z.]+/itm/\d+)", url)
-    return m.group(1) if m else url
+    m_ebay = re.match(r"(https?://www\.ebay\.[a-z.]+/itm/\d+)", url)
+    if m_ebay:
+        return m_ebay.group(1)
+    m_amz = re.match(r"https?://(?:www\.)?(amazon\.[a-z.]+)/.*?/(?:dp|gp/product)/([A-Z0-9]{10})", url)
+    if m_amz:
+        return f"https://www.{m_amz.group(1)}/dp/{m_amz.group(2)}"
+    return url
 
 
 def is_eu_listing(item: Listing) -> tuple[bool, str]:
