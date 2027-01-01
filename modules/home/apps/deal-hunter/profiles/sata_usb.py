@@ -52,6 +52,11 @@ BAIT_MENU_RE = re.compile(
     re.IGNORECASE,
 )
 
+JUNK_LOT_RE = re.compile(
+    r"\b(usw\.?|diverse[nsr]?|konvolut|sammlung|hifi|satellit|scart|dvi|displayport|hohlstecker|dc[\s-]*stecker)\b",
+    re.IGNORECASE,
+)
+
 WRONG_INTERFACE_RE = re.compile(
     r"\b("
     r"m\.?2|nvme|ngff|msata|"
@@ -113,6 +118,9 @@ def classify_sata_usb(item: Listing, *, min_price: float = 1.0) -> tuple[bool, s
         return False, item.reject_reason
     if BAIT_MENU_RE.search(blob):
         item.reject_reason = "multi-option bait price"
+        return False, item.reject_reason
+    if JUNK_LOT_RE.search(title):
+        item.reject_reason = "grab-bag lot / DC plug / unrelated cable"
         return False, item.reject_reason
 
     if not HAS_USB_RE.search(blob_low):
@@ -200,16 +208,15 @@ def classify_sata_usb(item: Listing, *, min_price: float = 1.0) -> tuple[bool, s
 
 def _build_ebay_jobs() -> dict[str, list[tuple[str, str, str, dict[str, str]]]]:
     compact = [
-        ("ebay.de", "DE", "SATA USB 3.0 Adapter 2,5", {"_sop": "15", "LH_BIN": "1", "LH_PrefLoc": "1"}),
-        ("ebay.de", "DE", "SATA USB Adapter 2,5", {"_sop": "15", "LH_BIN": "1", "LH_PrefLoc": "1"}),
-        ("ebay.de", "DE", "2,5 SATA Festplattengehäuse USB 3.0", {"_sop": "15", "LH_BIN": "1", "LH_PrefLoc": "1"}),
-        ("ebay.de", "DE", "SATA USB 3.0 Adapter 2,5", {"_sop": "15", "LH_BIN": "1", "LH_PrefLoc": "3"}),
+        ("ebay.de", "DE", "SATA USB 3.0 Adapter 2,5", {"_sop": "15", "buying_format": "BIN", "LH_PrefLoc": "1"}),
+        ("ebay.de", "DE", "SATA USB Adapter 2,5", {"_sop": "15", "buying_format": "BIN", "LH_PrefLoc": "1"}),
+        ("ebay.de", "DE", "2,5 SATA Festplattengehäuse USB 3.0", {"_sop": "15", "buying_format": "BIN", "LH_PrefLoc": "1"}),
     ]
     full = compact + [
-        ("ebay.de", "DE", "SATA USB C Adapter 2,5", {"_sop": "15", "LH_BIN": "1", "LH_PrefLoc": "3"}),
-        ("ebay.nl", "NL", "SATA USB 3.0 adapter 2.5", {"_sop": "15", "LH_BIN": "1", "LH_PrefLoc": "3"}),
-        ("ebay.fr", "FR", "adaptateur SATA USB 3.0 2.5", {"_sop": "15", "LH_BIN": "1", "LH_PrefLoc": "3"}),
-        ("ebay.it", "IT", "adattatore SATA USB 3.0 2.5", {"_sop": "15", "LH_BIN": "1", "LH_PrefLoc": "3"}),
+        ("ebay.de", "DE", "SATA USB C Adapter 2,5", {"_sop": "15", "buying_format": "BIN", "LH_PrefLoc": "1"}),
+        ("ebay.nl", "NL", "SATA USB 3.0 adapter 2.5", {"_sop": "15", "buying_format": "BIN", "LH_PrefLoc": "1"}),
+        ("ebay.fr", "FR", "adaptateur SATA USB 3.0 2.5", {"_sop": "15", "buying_format": "BIN", "LH_PrefLoc": "1"}),
+        ("ebay.it", "IT", "adattatore SATA USB 3.0 2.5", {"_sop": "15", "buying_format": "BIN", "LH_PrefLoc": "1"}),
     ]
     return {"compact": compact, "full": full}
 

@@ -710,10 +710,12 @@ def fetch_ebay(
     api_key: str,
     jobs: list[tuple[str, str, str, dict[str, str]]],
     mode: str,
+    debug: bool = False,
 ) -> tuple[list[Listing], str]:
     results: list[Listing] = []
     seen_ids: set[str] = set()
     errors = 0
+    last_err = ""
 
     for dom, cc, q, extra in jobs:
         params: dict[str, str] = {
@@ -729,6 +731,8 @@ def fetch_ebay(
             resp = client.get("https://serpapi.com/search.json", params=params, timeout=30.0)
             resp.raise_for_status()
             data = resp.json()
+            if data.get("error"):
+                raise RuntimeError(str(data["error"]))
             for r in data.get("organic_results", []):
                 pid = str(r.get("product_id") or r.get("link") or "")
                 if not pid or pid in seen_ids:
@@ -767,10 +771,23 @@ def fetch_ebay(
                         ),
                     )
                 )
-        except Exception:
+        except Exception as exc:
             errors += 1
+            msg = f"{type(exc).__name__}: {str(exc)[:80]}"
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+                try:
+                    err_body = exc.response.json().get("error", "")
+                except Exception:
+                    err_body = exc.response.text[:80]
+                msg = f"HTTP {exc.response.status_code}: {str(err_body)[:80]}"
+            last_err = msg
+            if debug:
+                print(f"[ebay:{dom}:{q}] {msg}", file=sys.stderr)
 
-    note = f"{len(jobs)} queries ({mode})" + (f", {errors} failed" if errors else "")
+    if errors and errors == len(jobs) and not results:
+        raise RuntimeError(last_err or "all eBay queries failed")
+
+    note = f"{len(jobs)} queries ({mode})" + (f", {errors} failed ({last_err})" if errors else "")
     return results, note
 
 
@@ -1215,7 +1232,7 @@ def run_sweep(
                         st.status, st.detail = "SKIPPED", "missing SERPAPI_API_KEY"
                         statuses.append(st)
                         continue
-                    raw_items, st.detail = fetch_ebay(client, key, jobs, mode=args.ebay_mode)
+                    raw_items, st.detail = fetch_ebay(client, key, jobs, mode=args.ebay_mode, debug=args.debug)
                 elif plat == "subito":
                     if not profile.subito_urls:
                         st.status, st.detail = "SKIPPED", "no Subito URLs configured"
