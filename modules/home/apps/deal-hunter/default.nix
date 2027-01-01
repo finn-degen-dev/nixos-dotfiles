@@ -15,6 +15,7 @@ let
     cp ${./profiles/__init__.py} $out/lib/deal-hunter/profiles/__init__.py
     cp ${./profiles/nikon.py} $out/lib/deal-hunter/profiles/nikon.py
     cp ${./profiles/parts.py} $out/lib/deal-hunter/profiles/parts.py
+    cp ${./profiles/sata_usb.py} $out/lib/deal-hunter/profiles/sata_usb.py
   '';
 
   deal-hunter = pkgs.writeShellApplication {

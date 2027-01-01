@@ -163,7 +163,7 @@ def parse_price(value: Any) -> tuple[float | None, str]:
         m_cur = NON_EUR_CURRENCY_RE.search(s)
         cur = m_cur.group(0).upper() if m_cur else "NON_EUR"
 
-    if re.search(r"\b(kostenlos|gratis|free|gratuit|gratuito|zu verschenken)\b", s, re.I):
+    if re.search(r"\b(kostenlos\w*|gratis\w*|free|gratuit\w*|gratuito|zu verschenken)\b", s, re.I):
         return 0.0, cur
 
     m = re.search(r"(\d{1,3}(?:[.,\s]\d{3})*(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)", s)
