@@ -244,6 +244,9 @@ class SeenDB:
         self.conn = sqlite3.connect(path, timeout=10.0)
         try:
             self.conn.execute("PRAGMA journal_mode=WAL")
+            # Reduce flash wear on eMMC while remaining crash-safe under WAL
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            self.conn.execute("PRAGMA temp_store=MEMORY")
             self.conn.execute("PRAGMA busy_timeout=5000")
         except sqlite3.Error:
             pass
@@ -275,6 +278,9 @@ class SeenDB:
         ):
             if col not in existing_cols:
                 self.conn.execute(f"ALTER TABLE listings ADD COLUMN {col} {col_type}")
+        self.conn.commit()
+
+    def commit(self) -> None:
         self.conn.commit()
 
     def prune_hard_junk(self, profile: HuntProfile) -> int:
@@ -320,11 +326,15 @@ class SeenDB:
         is_bargain: bool,
         *,
         queue_ai_notify: bool = False,
+        commit: bool = True,
+        last_seen_interval_s: int = 3600,
     ) -> tuple[bool, float]:
-        now = datetime.now(timezone.utc).isoformat()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
         row = self.conn.execute(
             """
-            SELECT lowest_price_eur, was_bargain, ai_score, ai_confirmed, ai_verdict, ai_reason, ai_model, ai_notify
+            SELECT last_seen, last_price_eur, lowest_price_eur, matched_category,
+                   was_bargain, ai_score, ai_confirmed, ai_verdict, ai_reason, ai_model, ai_notify
             FROM listings WHERE canonical_key = ?
             """,
             (item.canonical_key,),
@@ -353,10 +363,23 @@ class SeenDB:
                     1 if (is_bargain and queue_ai_notify) else 0,
                 ),
             )
-            self.conn.commit()
+            if commit:
+                self.conn.commit()
             return (is_bargain, 0.0)
 
-        prev_lowest, prev_was_bargain, ai_score, ai_confirmed, ai_verdict, ai_reason, ai_model, prev_notify = row
+        (
+            prev_last_seen,
+            prev_last_price,
+            prev_lowest,
+            prev_cat,
+            prev_was_bargain,
+            ai_score,
+            ai_confirmed,
+            ai_verdict,
+            ai_reason,
+            ai_model,
+            prev_notify,
+        ) = row
         drop = 0.0
         if prev_lowest is not None and price_now > 0 and (prev_lowest - price_now) >= self.min_drop_eur:
             drop = round(prev_lowest - price_now, 2)
@@ -379,6 +402,29 @@ class SeenDB:
             new_notify = 1
         else:
             new_notify = int(prev_notify or 0)
+
+        # Skip redundant eMMC writes for unchanged listings refreshed within last_seen_interval_s
+        if not is_drop:
+            stale_last_seen = True
+            if prev_last_seen:
+                try:
+                    prev_dt = datetime.fromisoformat(str(prev_last_seen).replace("Z", "+00:00"))
+                    if prev_dt.tzinfo is None:
+                        prev_dt = prev_dt.replace(tzinfo=timezone.utc)
+                    stale_last_seen = (now_dt - prev_dt).total_seconds() >= last_seen_interval_s
+                except Exception:
+                    stale_last_seen = True
+            same_price = (
+                prev_last_price is not None
+                and prev_lowest is not None
+                and abs(float(prev_last_price) - price_now) < 0.01
+                and abs(float(prev_lowest) - new_lowest) < 0.01
+            )
+            same_cat = (not item.matched_category) or (item.matched_category == (prev_cat or ""))
+            same_bargain = int(bool(prev_was_bargain)) == (1 if is_bargain else 0)
+            same_notify = int(prev_notify or 0) == new_notify
+            if not stale_last_seen and same_price and same_cat and same_bargain and same_notify:
+                return (should_alert, drop)
 
         if is_bargain and is_drop:
             self.conn.execute(
@@ -420,7 +466,8 @@ class SeenDB:
                     item.canonical_key,
                 ),
             )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
         return (should_alert, drop)
 
     def get_notify_pending_bargains(self, profile: HuntProfile, limit: int) -> list[Listing]:
@@ -1846,7 +1893,7 @@ def send_notifications(
 def spawn_ai_worker(profile_name: str, db_path: Path, args: argparse.Namespace) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     log_path = STATE_DIR / f"ai-{profile_name}.log"
-    if log_path.is_file() and log_path.stat().st_size > 262144:
+    if log_path.is_file() and log_path.stat().st_size > 65536:
         try:
             log_path.write_text("", encoding="utf-8")
         except OSError:
@@ -2187,7 +2234,7 @@ def run_sweep(
             plat = future_map[fut]
             results_by_plat[plat] = fut.result()
 
-    # Process DB writes strictly on the main thread to avoid SQLite contention
+    # Batch all DB writes into a single transaction per sweep to minimize eMMC fsync wear
     for plat in selected:
         st, raw_items, rate_limited = results_by_plat[plat]
         if rate_limited and st.status == "OK":
@@ -2202,6 +2249,7 @@ def run_sweep(
                 item,
                 is_bargain,
                 queue_ai_notify=queue_ai_notify,
+                commit=False,
             )
             if is_bargain:
                 st.bargains += 1
@@ -2229,6 +2277,8 @@ def run_sweep(
                     )
 
         statuses.append(st)
+
+    db.commit()
 
     rank_fn = profile.rank_score or (lambda x: x.discount_pct + (12.0 if x.price_drop_eur > 0 else 0.0))
     display_bargains.sort(key=rank_fn, reverse=True)
