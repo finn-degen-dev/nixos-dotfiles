@@ -194,21 +194,55 @@ def query_deals(db_path: Path, window: str, plat: str, q: str) -> tuple[list[dic
         conn.execute("PRAGMA busy_timeout=5000")
         cols = {row[1] for row in conn.execute("PRAGMA table_info(listings)").fetchall()}
         has_ai = "ai_score" in cols and "ai_confirmed" in cols
+        has_notify = "ai_notify" in cols
+        has_attempts = "ai_attempts" in cols
         if has_ai:
             valid_filter = (
                 f"was_bargain=1 AND (ai_confirmed IS NULL OR "
                 f"(ai_confirmed=1 AND (ai_score IS NULL OR ai_score>={MIN_VISIBLE_SCORE})))"
             )
             rejected_filter = f"was_bargain=1 AND (ai_confirmed=0 OR (ai_score IS NOT NULL AND ai_score<{MIN_VISIBLE_SCORE}))"
-            queued_filter = "was_bargain=1 AND ai_score IS NULL AND (ai_confirmed IS NULL OR ai_confirmed=1)"
         else:
             valid_filter = "was_bargain=1"
             rejected_filter = "0"
-            queued_filter = "0"
 
         now = datetime.now(timezone.utc)
         t24 = (now - timedelta(hours=24)).isoformat()
         t72 = (now - timedelta(hours=72)).isoformat()
+        if has_ai:
+            if has_notify and has_attempts:
+                queued_count = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM listings
+                    WHERE was_bargain=1 AND ai_score IS NULL
+                      AND (ai_confirmed IS NULL OR ai_confirmed=1)
+                      AND (COALESCE(ai_notify, 0)=1 OR (COALESCE(ai_attempts, 0)<3 AND first_seen>=?))
+                    """,
+                    (t72,),
+                ).fetchone()[0]
+            elif has_attempts:
+                queued_count = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM listings
+                    WHERE was_bargain=1 AND ai_score IS NULL
+                      AND (ai_confirmed IS NULL OR ai_confirmed=1)
+                      AND COALESCE(ai_attempts, 0)<3 AND first_seen>=?
+                    """,
+                    (t72,),
+                ).fetchone()[0]
+            else:
+                queued_count = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM listings
+                    WHERE was_bargain=1 AND ai_score IS NULL
+                      AND (ai_confirmed IS NULL OR ai_confirmed=1)
+                      AND first_seen>=?
+                    """,
+                    (t72,),
+                ).fetchone()[0]
+        else:
+            queued_count = 0
+
         counts = {
             "24h": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {valid_filter} AND first_seen>=?", (t24,)).fetchone()[0],
             "72h": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {valid_filter} AND first_seen>=?", (t72,)).fetchone()[0],
@@ -216,7 +250,7 @@ def query_deals(db_path: Path, window: str, plat: str, q: str) -> tuple[list[dic
             "live": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {valid_filter} AND last_seen>=?", (t24,)).fetchone()[0],
             "all": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {valid_filter}").fetchone()[0],
             "rejected": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {rejected_filter}").fetchone()[0] if has_ai else 0,
-            "queued": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {queued_filter}").fetchone()[0] if has_ai else 0,
+            "queued": queued_count,
         }
 
         where = [rejected_filter] if (window == "rejected" and has_ai) else [valid_filter]

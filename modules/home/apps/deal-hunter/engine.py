@@ -295,13 +295,13 @@ class SeenDB:
         """Clear previously saved bargain rows that now fail hard junk rules or tightened thresholds."""
         rows = self.conn.execute(
             """
-            SELECT canonical_key, platform, title, url, last_price_eur
+            SELECT canonical_key, platform, title, url, last_price_eur, matched_category, ai_confirmed
             FROM listings
             WHERE was_bargain = 1 AND (ai_confirmed IS NULL OR ai_confirmed = 1)
             """
         ).fetchall()
         pruned_keys: list[tuple[str]] = []
-        for canonical_key, platform, title, url, last_price in rows:
+        for canonical_key, platform, title, url, last_price, matched_cat, ai_confirmed in rows:
             lid = canonical_key.split(":", 1)[1] if ":" in canonical_key else canonical_key
             has_price = last_price is not None and float(last_price) > 0
             probe = Listing(
@@ -316,8 +316,12 @@ class SeenDB:
             if ok:
                 continue
             low_reason = reason.lower()
-            if "over threshold" in low_reason and not has_price:
-                continue
+            if "over threshold" in low_reason:
+                if not has_price or ai_confirmed == 1:
+                    continue
+                # Avoid pruning bargains whose category matched using description text not stored in SQLite
+                if matched_cat and probe.matched_category != matched_cat:
+                    continue
             if any(tok in low_reason for tok in HARD_JUNK_REASON_TOKENS):
                 pruned_keys.append((canonical_key,))
         if pruned_keys:
@@ -401,8 +405,9 @@ class SeenDB:
             item.ai_reason = str(ai_reason or "")
             item.ai_model = str(ai_model or "")
 
+        already_verified = ai_score is not None and not is_drop
         already_dismissed = ai_confirmed == 0 and not is_drop
-        should_alert = is_bargain and not already_dismissed and (not prev_was_bargain or is_drop)
+        should_alert = is_bargain and not already_dismissed and not already_verified and (not prev_was_bargain or is_drop)
 
         if not is_bargain:
             new_notify = 0
@@ -562,15 +567,16 @@ class SeenDB:
         )
         self.conn.commit()
 
-    def count_unverified_bargains(self, max_attempts: int = 3) -> int:
+    def count_unverified_bargains(self, max_attempts: int = 3, max_age_hours: int = 72) -> int:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).isoformat()
         row = self.conn.execute(
             """
             SELECT COUNT(*) FROM listings
             WHERE was_bargain = 1 AND ai_score IS NULL
               AND (ai_confirmed IS NULL OR ai_confirmed = 1)
-              AND (ai_notify = 1 OR COALESCE(ai_attempts, 0) < ?)
+              AND (ai_notify = 1 OR (COALESCE(ai_attempts, 0) < ? AND first_seen >= ?))
             """,
-            (max_attempts,),
+            (max_attempts, cutoff),
         ).fetchone()
         return int(row[0] if row else 0)
 
