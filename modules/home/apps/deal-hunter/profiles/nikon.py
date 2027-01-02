@@ -502,8 +502,8 @@ PROFILE = HuntProfile(
     title="Nikon 1 EU Deal Report",
     description="Pan-European Nikon 1 camera, lens & fixer-kit sniper (EU customs union only)",
     data_dir_name="nikon-deals",
-    default_platforms=list(ALL_PLATFORMS),
-    free_platforms=list(FREE_PLATFORMS),
+    default_platforms=[*ALL_PLATFORMS, "ebay_email"],
+    free_platforms=[*FREE_PLATFORMS, "ebay_email"],
     classify=classify_nikon,
     kleinanzeigen_queries=[
         (q, 350)

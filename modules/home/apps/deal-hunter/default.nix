@@ -4,6 +4,8 @@ let
   ntfyEnvFile = config.boredvoidater.ntfy.envFile;
   geminiKeysFile = config.sops.secrets."gemini_api_keys".path;
   omnirouteEnvFile = "${config.home.homeDirectory}/.config/omniroute/sops.env";
+  gmailAddressFile = config.sops.secrets."gmail_address".path;
+  gmailAppPasswordFile = config.sops.secrets."gmail_app_password".path;
 
   pythonEnv = pkgs.python3.withPackages (ps: [
     ps.httpx
@@ -14,6 +16,7 @@ let
     mkdir -p $out/lib/deal-hunter/profiles
     cp ${./common.py} $out/lib/deal-hunter/common.py
     cp ${./ai_verify.py} $out/lib/deal-hunter/ai_verify.py
+    cp ${./ebay_email.py} $out/lib/deal-hunter/ebay_email.py
     cp ${./engine.py} $out/lib/deal-hunter/engine.py
     cp ${./profiles/__init__.py} $out/lib/deal-hunter/profiles/__init__.py
     cp ${./profiles/nikon.py} $out/lib/deal-hunter/profiles/nikon.py
@@ -32,6 +35,9 @@ let
     text = ''
       export DEAL_HUNTER_GEMINI_KEYS_FILE="''${DEAL_HUNTER_GEMINI_KEYS_FILE:-${geminiKeysFile}}"
       export DEAL_HUNTER_OMNIROUTE_ENV="''${DEAL_HUNTER_OMNIROUTE_ENV:-${omnirouteEnvFile}}"
+      export EBAY_IMAP_USER_FILE="''${EBAY_IMAP_USER_FILE:-${gmailAddressFile}}"
+      export EBAY_IMAP_PASS_FILE="''${EBAY_IMAP_PASS_FILE:-${gmailAppPasswordFile}}"
+      export EBAY_IMAP_LABEL="''${EBAY_IMAP_LABEL:-Deals}"
 
       if [ -r "${ntfyEnvFile}" ]; then
         while IFS='=' read -r k v || [ -n "$k" ]; do

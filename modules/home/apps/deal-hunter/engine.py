@@ -44,6 +44,7 @@ from common import (  # noqa: E402
     parse_retry_after,
     record_rate_limit,
 )
+from ebay_email import fetch_ebay_email  # noqa: E402
 from profiles import discover_profiles, load_profile  # noqa: E402
 
 
@@ -180,6 +181,13 @@ def load_secrets() -> dict[str, str]:
         "DISCORD_WEBHOOK_URL",
         "TELEGRAM_BOT_TOKEN",
         "TELEGRAM_CHAT_ID",
+        "EBAY_IMAP_USER",
+        "EBAY_IMAP_PASSWORD",
+        "EBAY_IMAP_HOST",
+        "EBAY_IMAP_LABEL",
+        "EBAY_IMAP_SENDER",
+        "GMAIL_ADDRESS",
+        "GMAIL_APP_PASSWORD",
     ):
         if os.environ.get(key):
             secrets[key] = os.environ[key].strip()
@@ -2145,6 +2153,17 @@ def _fetch_single_platform(
                 st.status = "SKIPPED"
                 st.detail = f"direct blocked ({str(direct_err)[:70]}); {'--free-only active' if args.free_only else 'missing SERPAPI_API_KEY'}"
                 return st, [], False
+
+        if plat == "ebay_email":
+            items, st.detail, rl = fetch_ebay_email(profile.name, secrets, debug=args.debug)
+            if not items and (
+                "missing EBAY_IMAP" in st.detail
+                or "not found" in st.detail
+                or "IMAP auth/error" in st.detail
+                or "IMAP error" in st.detail
+            ):
+                st.status = "ERROR" if "error" in st.detail.lower() else "SKIPPED"
+            return st, items, rl
 
         if plat == "ebay":
             jobs = profile.ebay_jobs.get(args.ebay_mode) or profile.ebay_jobs.get("compact") or []
