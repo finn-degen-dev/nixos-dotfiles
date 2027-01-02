@@ -8,13 +8,23 @@ import os
 import re
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 from bs4 import BeautifulSoup
 
-from common import HuntProfile, Listing, XDG_CONFIG
+from common import (
+    GEMINI_BACKOFF_STEPS,
+    HuntProfile,
+    Listing,
+    XDG_CONFIG,
+    clear_rate_limit,
+    get_cooldown_remaining,
+    parse_retry_after,
+    record_rate_limit,
+)
 
 
 DEFAULT_GEMINI_MODELS: list[str] = [
@@ -134,10 +144,13 @@ def _compact_ws(text: str, limit: int = 1450) -> str:
 def fetch_listing_page(client: httpx.Client, item: Listing, char_limit: int = 1450) -> tuple[str, str]:
     """Fetch listing webpage and return (status, extracted_text).
 
-    status is one of: 'ok', 'gone', 'blocked', 'error'.
+    status is one of: 'ok', 'gone', 'cooldown', 'blocked', 'error'.
     """
     if not item.url or not item.url.startswith(("http://", "https://")):
         return "error", ""
+
+    if get_cooldown_remaining(item.platform) > 0:
+        return "cooldown", "Platform currently in rate-limit cooldown"
 
     headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
@@ -152,13 +165,22 @@ def fetch_listing_page(client: httpx.Client, item: Listing, char_limit: int = 14
     if resp.status_code in (404, 410):
         return "gone", f"HTTP {resp.status_code}"
     if resp.status_code in (401, 403, 429, 503):
+        retry_after = parse_retry_after(resp)
+        record_rate_limit(item.platform, f"detail HTTP {resp.status_code}", retry_after=retry_after)
         return "blocked", f"HTTP {resp.status_code}"
     if resp.status_code >= 400:
         return "error", f"HTTP {resp.status_code}"
 
     html_text = resp.text
     low = html_text.lower()
-    if "validatecaptcha" in low or "just a moment..." in low or "cf-browser-verification" in low:
+    if (
+        "validatecaptcha" in low
+        or "just a moment..." in low
+        or "cf-browser-verification" in low
+        or "zu viele anfragen" in low
+        or "too many requests" in low
+    ):
+        record_rate_limit(item.platform, "detail bot check / rate limit")
         return "blocked", "Bot protection page"
 
     soup = BeautifulSoup(html_text, "html.parser")
@@ -283,6 +305,10 @@ def _call_gemini_json(
     timeout: float = 45.0,
     debug: bool = False,
 ) -> tuple[Any | None, str, str]:
+    rem = get_cooldown_remaining("gemini")
+    if rem > 0:
+        return None, "", f"Gemini cooldown ({int(rem)}s remaining)"
+
     body = {
         "systemInstruction": {"parts": [{"text": system_instruction}]},
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -293,6 +319,9 @@ def _call_gemini_json(
     }
 
     last_err = ""
+    saw_rate_limit = False
+    max_retry_after: int | None = None
+
     for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         for idx, api_key in enumerate(keys, start=1):
@@ -307,6 +336,7 @@ def _call_gemini_json(
                     timeout=timeout,
                 )
                 if resp.status_code == 200:
+                    clear_rate_limit("gemini")
                     payload = resp.json()
                     cands = payload.get("candidates") or []
                     if not cands:
@@ -318,14 +348,31 @@ def _call_gemini_json(
                 if resp.status_code == 404:
                     last_err = f"{model}: 404 not found"
                     break
-                if resp.status_code in (429, 500, 502, 503):
+                if resp.status_code in (429, 503):
+                    saw_rate_limit = True
+                    ra = parse_retry_after(resp, min_s=15, max_s=600)
+                    if ra is not None:
+                        max_retry_after = max(max_retry_after or 0, ra)
                     last_err = f"{model}#k{idx}: HTTP {resp.status_code}"
+                    time.sleep(1.5)
+                    continue
+                if resp.status_code in (500, 502):
+                    last_err = f"{model}#k{idx}: HTTP {resp.status_code}"
+                    time.sleep(1.0)
                     continue
                 last_err = f"{model}#k{idx}: HTTP {resp.status_code} {resp.text[:140]}"
             except Exception as exc:
                 last_err = f"{model}#k{idx}: {type(exc).__name__}: {str(exc)[:100]}"
             if debug:
                 print(f"[ai_verify] {last_err}", file=sys.stderr)
+
+    if saw_rate_limit:
+        record_rate_limit(
+            "gemini",
+            last_err or "HTTP 429",
+            retry_after=max_retry_after,
+            backoff_steps=GEMINI_BACKOFF_STEPS,
+        )
 
     return None, "", last_err
 

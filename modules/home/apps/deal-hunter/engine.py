@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Modular Pan-European Deal Hunter Engine (EU customs union only + batched/background Gemini verify)."""
+"""Modular Pan-European Deal Hunter Engine (parallel platforms + rate-limit backoff + background Gemini verify)."""
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
 import json
 import os
+import random
 import re
 import shutil
 import sqlite3
@@ -30,17 +32,20 @@ from common import (  # noqa: E402
     HuntProfile,
     Listing,
     PlatformStatus,
+    RateLimitError,
+    STATE_DIR,
     XDG_CONFIG,
     XDG_DATA,
     clean_url,
+    clear_rate_limit,
     extract_any_price_from_dict,
+    get_cooldown_remaining,
     parse_price,
+    parse_retry_after,
+    record_rate_limit,
 )
 from profiles import discover_profiles, load_profile  # noqa: E402
 
-
-XDG_STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
-STATE_DIR = XDG_STATE / "deal-hunter"
 
 HARD_JUNK_REASON_TOKENS = (
     "wanted",
@@ -59,6 +64,30 @@ HARD_JUNK_REASON_TOKENS = (
     "loose spare",
     "non-nikon-1",
 )
+
+BOT_MARKERS = (
+    "validatecaptcha",
+    "just a moment...",
+    "cf-browser-verification",
+    "zu viele anfragen",
+    "too many requests",
+    "verify you are human",
+    "api-services-support@amazon",
+)
+
+
+def _check_rate_limit_response(platform: str, resp: httpx.Response) -> None:
+    if resp.status_code in (429, 403, 503):
+        ra = parse_retry_after(resp)
+        raise RateLimitError(f"HTTP {resp.status_code}", retry_after=ra)
+    body_low = resp.text[:8000].lower()
+    if any(marker in body_low for marker in BOT_MARKERS):
+        raise RateLimitError(f"{platform} bot check / rate limit")
+
+
+def _fmt_wait(seconds: float) -> str:
+    mins = max(1, int(round(seconds / 60.0)))
+    return f"{mins}m"
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +216,6 @@ def _hydrate_listing_from_row(
         total_eur=price_val,
         is_new=is_new,
     )
-    # Re-populate threshold_eur / discount_pct / notes from the profile without losing stored category
     probe = Listing(
         platform=platform,
         listing_id=listing_id,
@@ -233,7 +261,6 @@ class SeenDB:
             )
             """
         )
-        # Seamlessly migrate existing databases to store Gemini verification verdicts & queue flags
         existing_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(listings)").fetchall()}
         for col, col_type in (
             ("ai_score", "INTEGER"),
@@ -489,7 +516,7 @@ class SeenDB:
 
 
 # ---------------------------------------------------------------------------
-# 1. Kleinanzeigen (FREE — MCP stdio with HTML fallback)
+# 1. Kleinanzeigen (FREE — Direct HTML first, MCP fallback only on non-429 failure)
 # ---------------------------------------------------------------------------
 
 
@@ -624,7 +651,8 @@ def scrape_kleinanzeigen_html(
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
         "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
     }
-    resp = client.get(url, headers=headers, timeout=20.0, follow_redirects=True)
+    resp = client.get(url, headers=headers, timeout=15.0, follow_redirects=True)
+    _check_rate_limit_response("kleinanzeigen", resp)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
     out: list[Listing] = []
@@ -703,15 +731,40 @@ def scrape_kleinanzeigen_html(
 
 
 def fetch_kleinanzeigen(
-    client: httpx.Client,
     queries: list[tuple[str, int]],
     min_price: int = 0,
     debug: bool = False,
-) -> tuple[list[Listing], str]:
+) -> tuple[list[Listing], str, bool]:
     results: list[Listing] = []
     seen_ids: set[str] = set()
-    method_used = f"mcp (free, {len(queries)}q)"
+    rate_limited = False
+    rl_note = ""
 
+    with httpx.Client(follow_redirects=True) as client:
+        for idx, (q, max_p) in enumerate(queries):
+            try:
+                for item in scrape_kleinanzeigen_html(client, q, max_price=max_p, min_price=min_price):
+                    if item.canonical_key not in seen_ids:
+                        seen_ids.add(item.canonical_key)
+                        results.append(item)
+            except RateLimitError as rl:
+                wait_s = record_rate_limit("kleinanzeigen", rl.reason, retry_after=rl.retry_after)
+                rate_limited = True
+                rl_note = f"paused {_fmt_wait(wait_s)} ({rl.reason})"
+                break
+            except Exception as exc:
+                if debug:
+                    print(f"[html:{q}] error: {exc}", file=sys.stderr)
+            if idx + 1 < len(queries):
+                time.sleep(random.uniform(0.55, 0.95))
+
+    if results or rate_limited:
+        detail = f"html-direct (free, {len(queries)}q)"
+        if rl_note:
+            detail += f" [{rl_note}]"
+        return results, detail, rate_limited
+
+    # Only fall back to MCP when HTML returned 0 hits without rate-limiting
     try:
         with KleinanzeigenMCPClient() as mcp:
             for q, max_p in queries:
@@ -750,26 +803,11 @@ def fetch_kleinanzeigen(
                             is_make_offer=("vb" in raw_p.lower() and p_val is None),
                         )
                     )
-        if not results or sum(1 for x in results if x.price_eur is None) / len(results) > 0.65:
-            raise RuntimeError("MCP omitted prices -> switching to HTML parser")
-    except Exception as mcp_err:
+        return results, f"mcp fallback (free, {len(queries)}q)", False
+    except Exception as exc:
         if debug:
-            print(f"[mcp] fallback to HTML ({mcp_err})", file=sys.stderr)
-        results = []
-        seen_ids = set()
-        method_used = f"html-direct ({type(mcp_err).__name__}, {len(queries)}q)"
-        for q, max_p in queries:
-            try:
-                for item in scrape_kleinanzeigen_html(client, q, max_price=max_p, min_price=min_price):
-                    if item.canonical_key not in seen_ids:
-                        seen_ids.add(item.canonical_key)
-                        results.append(item)
-            except Exception as exc:
-                if debug:
-                    print(f"[html:{q}] error: {exc}", file=sys.stderr)
-            time.sleep(0.35)
-
-    return results, method_used
+            print(f"[mcp fallback] error: {exc}", file=sys.stderr)
+        return results, f"html-direct (0 hits, {len(queries)}q)", False
 
 
 # ---------------------------------------------------------------------------
@@ -793,65 +831,78 @@ def _find_adverts(obj: Any) -> list[dict[str, Any]]:
     return []
 
 
-def fetch_willhaben_direct(client: httpx.Client, queries: list[str]) -> tuple[list[Listing], str]:
+def fetch_willhaben_direct(queries: list[str]) -> tuple[list[Listing], str, bool]:
     headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
         "Accept-Language": "de-AT,de;q=0.9,en;q=0.8",
     }
     results: list[Listing] = []
     seen: set[str] = set()
+    rate_limited = False
+    rl_note = ""
 
-    for q in queries:
-        url = f"https://www.willhaben.at/iad/kaufen-und-verkaufen/marktplatz?keyword={quote_plus(q)}&rows=40"
-        try:
-            resp = client.get(url, headers=headers, timeout=25.0)
-            resp.raise_for_status()
-        except Exception:
-            continue
-        soup = BeautifulSoup(resp.text, "html.parser")
-        script = soup.find("script", id="__NEXT_DATA__")
-        if not script or not script.string:
-            continue
-        data = json.loads(script.string)
-        for ad in _find_adverts(data):
-            ad_id = str(ad.get("id") or "")
-            if not ad_id or ad_id in seen:
+    with httpx.Client(follow_redirects=True) as client:
+        for idx, q in enumerate(queries):
+            url = f"https://www.willhaben.at/iad/kaufen-und-verkaufen/marktplatz?keyword={quote_plus(q)}&rows=40"
+            try:
+                resp = client.get(url, headers=headers, timeout=18.0)
+                _check_rate_limit_response("willhaben", resp)
+                resp.raise_for_status()
+            except RateLimitError as rl:
+                wait_s = record_rate_limit("willhaben", rl.reason, retry_after=rl.retry_after)
+                rate_limited = True
+                rl_note = f"paused {_fmt_wait(wait_s)} ({rl.reason})"
+                break
+            except Exception:
                 continue
-            seen.add(ad_id)
-            attrs: dict[str, str] = {}
-            for a in (ad.get("attributes") or {}).get("attribute", []):
-                name = a.get("name")
-                vals = a.get("values") or []
-                if name and vals:
-                    attrs[name] = str(vals[0])
+            soup = BeautifulSoup(resp.text, "html.parser")
+            script = soup.find("script", id="__NEXT_DATA__")
+            if not script or not script.string:
+                continue
+            data = json.loads(script.string)
+            for ad in _find_adverts(data):
+                ad_id = str(ad.get("id") or "")
+                if not ad_id or ad_id in seen:
+                    continue
+                seen.add(ad_id)
+                attrs: dict[str, str] = {}
+                for a in (ad.get("attributes") or {}).get("attribute", []):
+                    name = a.get("name")
+                    vals = a.get("values") or []
+                    if name and vals:
+                        attrs[name] = str(vals[0])
 
-            seo_url = attrs.get("SEO_URL", "")
-            ad_url = (
-                urljoin("https://www.willhaben.at/iad/", seo_url.lstrip("/"))
-                if seo_url
-                else f"https://www.willhaben.at/iad/object?adId={ad_id}"
-            )
-            raw_p = attrs.get("PRICE/AMOUNT") or attrs.get("PRICE") or attrs.get("PRICE_FOR_DISPLAY") or ""
-            p_val, cur = parse_price(raw_p)
-            loc = ", ".join(x for x in (attrs.get("LOCATION"), attrs.get("STATE")) if x) or "AT"
-            results.append(
-                Listing(
-                    platform="willhaben",
-                    listing_id=ad_id,
-                    title=str(ad.get("description") or attrs.get("HEADING") or ""),
-                    price_eur=p_val,
-                    shipping_eur=None,
-                    url=ad_url,
-                    location=loc,
-                    country="AT",
-                    description=attrs.get("BODY_DYN", ""),
-                    currency=cur,
-                    raw_price=raw_p,
+                seo_url = attrs.get("SEO_URL", "")
+                ad_url = (
+                    urljoin("https://www.willhaben.at/iad/", seo_url.lstrip("/"))
+                    if seo_url
+                    else f"https://www.willhaben.at/iad/object?adId={ad_id}"
                 )
-            )
-        time.sleep(0.3)
+                raw_p = attrs.get("PRICE/AMOUNT") or attrs.get("PRICE") or attrs.get("PRICE_FOR_DISPLAY") or ""
+                p_val, cur = parse_price(raw_p)
+                loc = ", ".join(x for x in (attrs.get("LOCATION"), attrs.get("STATE")) if x) or "AT"
+                results.append(
+                    Listing(
+                        platform="willhaben",
+                        listing_id=ad_id,
+                        title=str(ad.get("description") or attrs.get("HEADING") or ""),
+                        price_eur=p_val,
+                        shipping_eur=None,
+                        url=ad_url,
+                        location=loc,
+                        country="AT",
+                        description=attrs.get("BODY_DYN", ""),
+                        currency=cur,
+                        raw_price=raw_p,
+                    )
+                )
+            if idx + 1 < len(queries):
+                time.sleep(random.uniform(0.35, 0.65))
 
-    return results, f"AT direct JSON (free, {len(queries)}q)"
+    detail = f"AT direct JSON (free, {len(queries)}q)"
+    if rl_note:
+        detail += f" [{rl_note}]"
+    return results, detail, rate_limited
 
 
 # ---------------------------------------------------------------------------
@@ -860,73 +911,86 @@ def fetch_willhaben_direct(client: httpx.Client, queries: list[str]) -> tuple[li
 
 
 def fetch_adevinta_direct(
-    client: httpx.Client,
     platform: str,
     domain: str,
     cc: str,
     queries: list[str],
-) -> tuple[list[Listing], str]:
+) -> tuple[list[Listing], str, bool]:
     headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
         "Accept": "application/json",
     }
     results: list[Listing] = []
     seen: set[str] = set()
+    rate_limited = False
+    rl_note = ""
 
-    for q in queries:
-        try:
-            resp = client.get(
-                f"https://{domain}/lrp/api/search",
-                params={
-                    "query": q,
-                    "limit": "30",
-                    "offset": "0",
-                    "searchInTitleAndDescription": "true",
-                    "viewOptions": "list-view",
-                },
-                headers=headers,
-                timeout=25.0,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        except Exception:
-            continue
-        for ad in data.get("listings", []):
-            lid = str(ad.get("itemId") or "")
-            if not lid or lid in seen:
-                continue
-            seller_name = str((ad.get("sellerInformation") or {}).get("sellerName") or "")
-            if lid.startswith("a") or "catawiki" in seller_name.lower():
-                continue
-            seen.add(lid)
-            p_info = ad.get("priceInfo") or {}
-            p_type = str(p_info.get("priceType") or "")
-            p_val, cur = parse_price(p_info)
-            is_offer = p_type in ("FAST_BID", "MIN_BID", "SEE_DESCRIPTION") and (p_val is None or p_val < 5.0)
-            vip = str(ad.get("vipUrl") or "")
-            url = urljoin(f"https://{domain}", vip) if vip else f"https://{domain}/v/{lid}"
-            loc_obj = ad.get("location") or {}
-            city = str(loc_obj.get("cityName") or "")
-            country_code = str(loc_obj.get("countryAbbreviation") or cc).upper()
-            results.append(
-                Listing(
-                    platform=platform,
-                    listing_id=lid,
-                    title=str(ad.get("title") or ""),
-                    price_eur=p_val,
-                    shipping_eur=None,
-                    url=url,
-                    location=f"{city}, {country_code}".strip(", "),
-                    country=country_code,
-                    description=str(ad.get("description") or ""),
-                    currency=cur,
-                    raw_price=p_type,
-                    is_make_offer=is_offer,
+    with httpx.Client(follow_redirects=True) as client:
+        for idx, q in enumerate(queries):
+            try:
+                resp = client.get(
+                    f"https://{domain}/lrp/api/search",
+                    params={
+                        "query": q,
+                        "limit": "30",
+                        "offset": "0",
+                        "searchInTitleAndDescription": "true",
+                        "viewOptions": "list-view",
+                    },
+                    headers=headers,
+                    timeout=18.0,
                 )
-            )
-        time.sleep(0.25)
+                if resp.status_code in (429, 403, 503):
+                    raise RateLimitError(f"HTTP {resp.status_code}", retry_after=parse_retry_after(resp))
+                resp.raise_for_status()
+                data = resp.json()
+            except RateLimitError as rl:
+                wait_s = record_rate_limit(platform, rl.reason, retry_after=rl.retry_after)
+                rate_limited = True
+                rl_note = f"paused {_fmt_wait(wait_s)} ({rl.reason})"
+                break
+            except Exception:
+                continue
+            for ad in data.get("listings", []):
+                lid = str(ad.get("itemId") or "")
+                if not lid or lid in seen:
+                    continue
+                seller_name = str((ad.get("sellerInformation") or {}).get("sellerName") or "")
+                if lid.startswith("a") or "catawiki" in seller_name.lower():
+                    continue
+                seen.add(lid)
+                p_info = ad.get("priceInfo") or {}
+                p_type = str(p_info.get("priceType") or "")
+                p_val, cur = parse_price(p_info)
+                is_offer = p_type in ("FAST_BID", "MIN_BID", "SEE_DESCRIPTION") and (p_val is None or p_val < 5.0)
+                vip = str(ad.get("vipUrl") or "")
+                url = urljoin(f"https://{domain}", vip) if vip else f"https://{domain}/v/{lid}"
+                loc_obj = ad.get("location") or {}
+                city = str(loc_obj.get("cityName") or "")
+                country_code = str(loc_obj.get("countryAbbreviation") or cc).upper()
+                results.append(
+                    Listing(
+                        platform=platform,
+                        listing_id=lid,
+                        title=str(ad.get("title") or ""),
+                        price_eur=p_val,
+                        shipping_eur=None,
+                        url=url,
+                        location=f"{city}, {country_code}".strip(", "),
+                        country=country_code,
+                        description=str(ad.get("description") or ""),
+                        currency=cur,
+                        raw_price=p_type,
+                        is_make_offer=is_offer,
+                    )
+                )
+            if idx + 1 < len(queries):
+                time.sleep(random.uniform(0.25, 0.45))
 
-    return results, f"{cc} direct JSON (free, {len(queries)}q)"
+    detail = f"{cc} direct JSON (free, {len(queries)}q)"
+    if rl_note:
+        detail += f" [{rl_note}]"
+    return results, detail, rate_limited
 
 
 # ---------------------------------------------------------------------------
@@ -934,7 +998,7 @@ def fetch_adevinta_direct(
 # ---------------------------------------------------------------------------
 
 
-def fetch_vinted_direct(queries: list[str]) -> tuple[list[Listing], str]:
+def fetch_vinted_direct(queries: list[str]) -> tuple[list[Listing], str, bool]:
     base_headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
         "Accept": "application/json, text/plain, */*",
@@ -947,13 +1011,17 @@ def fetch_vinted_direct(queries: list[str]) -> tuple[list[Listing], str]:
     }
     results: list[Listing] = []
     seen: set[str] = set()
+    rate_limited = False
+    rl_note = ""
 
-    with httpx.Client(follow_redirects=True, headers=base_headers, timeout=20.0) as vclient:
+    with httpx.Client(follow_redirects=True, headers=base_headers, timeout=16.0) as vclient:
         warm = vclient.get("https://www.vinted.de/how_it_works", headers={"Accept": "text/html"})
-        if warm.status_code in (401, 403, 429):
-            raise PermissionError(f"Vinted warmup blocked ({warm.status_code})")
+        if warm.status_code in (401, 403, 429, 503):
+            ra = parse_retry_after(warm)
+            wait_s = record_rate_limit("vinted", f"warmup HTTP {warm.status_code}", retry_after=ra)
+            raise RateLimitError(f"warmup HTTP {warm.status_code} (paused {_fmt_wait(wait_s)})", retry_after=ra)
 
-        for q in queries:
+        for idx, q in enumerate(queries):
             resp = vclient.get(
                 "https://api.vinted.de/svc-catalogue/items",
                 params={
@@ -963,8 +1031,15 @@ def fetch_vinted_direct(queries: list[str]) -> tuple[list[Listing], str]:
                     "per_page": "30",
                 },
             )
-            if resp.status_code in (401, 403, 404, 429):
-                if not results:
+            if resp.status_code in (401, 403, 404, 429, 503):
+                ra = parse_retry_after(resp)
+                if resp.status_code in (401, 403, 429, 503):
+                    wait_s = record_rate_limit("vinted", f"HTTP {resp.status_code}", retry_after=ra)
+                    rate_limited = True
+                    rl_note = f"paused {_fmt_wait(wait_s)} (HTTP {resp.status_code})"
+                    if not results:
+                        raise RateLimitError(f"HTTP {resp.status_code} (paused {_fmt_wait(wait_s)})", retry_after=ra)
+                elif not results:
                     raise PermissionError(f"Vinted svc-catalogue returned {resp.status_code}")
                 break
             resp.raise_for_status()
@@ -1003,9 +1078,13 @@ def fetch_vinted_direct(queries: list[str]) -> tuple[list[Listing], str]:
                         raw_price=str(p_obj or ""),
                     )
                 )
-            time.sleep(0.5)
+            if idx + 1 < len(queries):
+                time.sleep(random.uniform(0.55, 0.95))
 
-    return results, f"DE/EU svc-catalogue (free, {len(queries)}q)"
+    detail = f"DE/EU svc-catalogue (free, {len(queries)}q)"
+    if rl_note:
+        detail += f" [{rl_note}]"
+    return results, detail, rate_limited
 
 
 # ---------------------------------------------------------------------------
@@ -1041,195 +1120,107 @@ def _parse_amazon_shipping(text: str) -> tuple[float | None, bool]:
 
 
 def fetch_amazon_direct(
-    client: httpx.Client,
     jobs: list[tuple[str, str, str, dict[str, str]]],
     mode: str,
     debug: bool = False,
-) -> tuple[list[Listing], str]:
+) -> tuple[list[Listing], str, bool]:
     results: list[Listing] = []
     seen_ids: set[str] = set()
-    blocked_hits = 0
+    rate_limited = False
+    rl_note = ""
 
-    for dom, cc, q, extra in jobs:
-        lang_tag = AMAZON_LANG_BY_DOMAIN.get(dom, "de_DE").replace("_", "-")
-        headers = {
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": f"{lang_tag},{lang_tag.split('-')[0]};q=0.9,en;q=0.6",
-            "Upgrade-Insecure-Requests": "1",
-        }
-        params: dict[str, str] = {"k": q}
-        params.update(extra)
+    with httpx.Client(follow_redirects=True) as client:
+        for idx, (dom, cc, q, extra) in enumerate(jobs):
+            lang_tag = AMAZON_LANG_BY_DOMAIN.get(dom, "de_DE").replace("_", "-")
+            headers = {
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": f"{lang_tag},{lang_tag.split('-')[0]};q=0.9,en;q=0.6",
+                "Upgrade-Insecure-Requests": "1",
+            }
+            params: dict[str, str] = {"k": q}
+            params.update(extra)
 
-        try:
-            resp = client.get(f"https://www.{dom}/s", params=params, headers=headers, timeout=20.0)
-        except Exception as exc:
-            if debug:
-                print(f"[amazon-direct:{dom}:{q}] error: {exc}", file=sys.stderr)
-            continue
-
-        body_low = resp.text.lower()
-        is_captcha = (
-            resp.status_code in (403, 429, 503)
-            or "validatecaptcha" in body_low
-            or "robot check" in body_low
-            or "api-services-support@amazon" in body_low
-        )
-        if is_captcha:
-            blocked_hits += 1
-            if debug:
-                print(f"[amazon-direct:{dom}:{q}] blocked (HTTP {resp.status_code})", file=sys.stderr)
-            if not results:
-                raise PermissionError(f"Amazon bot check / HTTP {resp.status_code}")
-            break
-
-        if resp.status_code != 200:
-            if debug:
-                print(f"[amazon-direct:{dom}:{q}] HTTP {resp.status_code}", file=sys.stderr)
-            continue
-
-        soup = BeautifulSoup(resp.text, "html.parser")
-        cards = soup.select('div[data-component-type="s-search-result"][data-asin]')
-        if not cards:
-            continue
-
-        for card in cards:
-            asin = str(card.get("data-asin") or "").strip().upper()
-            if not asin or len(asin) != 10 or asin in seen_ids:
-                continue
-            classes = card.get("class") or []
-            if "AdHolder" in classes or card.select_one(".puis-sponsored-label-text"):
+            try:
+                resp = client.get(f"https://www.{dom}/s", params=params, headers=headers, timeout=18.0)
+                _check_rate_limit_response("amazon", resp)
+            except RateLimitError as rl:
+                wait_s = record_rate_limit("amazon", rl.reason, retry_after=rl.retry_after)
+                rate_limited = True
+                rl_note = f"paused {_fmt_wait(wait_s)} ({rl.reason})"
+                if not results:
+                    raise RateLimitError(f"{rl.reason} ({rl_note})", retry_after=rl.retry_after)
+                break
+            except Exception as exc:
+                if debug:
+                    print(f"[amazon-direct:{dom}:{q}] error: {exc}", file=sys.stderr)
                 continue
 
-            h2 = card.select_one("h2")
-            if not h2:
-                continue
-            title = h2.get_text(" ", strip=True)
-            if not title:
+            if resp.status_code != 200:
+                if debug:
+                    print(f"[amazon-direct:{dom}:{q}] HTTP {resp.status_code}", file=sys.stderr)
                 continue
 
-            card_text_low = card.get_text(" ", strip=True).lower()
-            if "derzeit nicht verfügbar" in card_text_low or "currently unavailable" in card_text_low:
+            soup = BeautifulSoup(resp.text, "html.parser")
+            cards = soup.select('div[data-component-type="s-search-result"][data-asin]')
+            if not cards:
                 continue
 
-            raw_p = ""
-            p_val: float | None = None
-            cur = "EUR"
-            for price_box in card.select(".a-price"):
-                box_classes = price_box.get("class") or []
-                if "a-text-price" in box_classes or price_box.get("data-a-strike") == "true":
+            for card in cards:
+                asin = str(card.get("data-asin") or "").strip().upper()
+                if not asin or len(asin) != 10 or asin in seen_ids:
                     continue
-                off = price_box.select_one(".a-offscreen")
-                if not off:
-                    continue
-                cand = off.get_text(" ", strip=True)
-                if not cand or "/" in cand:
-                    continue
-                parsed_p, parsed_cur = parse_price(cand)
-                if parsed_p is not None and parsed_p > 0:
-                    raw_p, p_val, cur = cand, parsed_p, parsed_cur
-                    break
-
-            if p_val is None:
-                continue
-
-            delivery_el = card.select_one('[data-cy="delivery-recipe"]') or card.select_one(".udm-primary-delivery-message")
-            delivery_text = delivery_el.get_text(" ", strip=True) if delivery_el else ""
-            has_prime = bool(card.select_one("i.a-icon-prime, span[aria-label*='Prime'], i[aria-label*='Prime']"))
-            ship_val, prime_free_note = _parse_amazon_shipping(delivery_text)
-
-            desc_parts = [x for x in (delivery_text, "Prime" if has_prime else "", "free w/ Prime" if prime_free_note else "") if x]
-            seen_ids.add(asin)
-            results.append(
-                Listing(
-                    platform="amazon",
-                    listing_id=asin,
-                    title=title,
-                    price_eur=p_val,
-                    shipping_eur=ship_val,
-                    url=f"https://www.{dom}/dp/{asin}",
-                    location=f"{dom} (Prime)" if has_prime else dom,
-                    country=cc,
-                    description=" | ".join(desc_parts),
-                    currency=cur,
-                    raw_price=raw_p,
-                )
-            )
-        time.sleep(0.9)
-
-    if not results:
-        raise PermissionError("Amazon direct HTML returned 0 parseable results (possible bot check)")
-
-    detail = f"direct HTML (free, {len(jobs)}q, {mode})" + (f", {blocked_hits} blocked" if blocked_hits else "")
-    return results, detail
-
-
-def fetch_amazon_serpapi(
-    client: httpx.Client,
-    api_key: str,
-    jobs: list[tuple[str, str, str, dict[str, str]]],
-    mode: str,
-    debug: bool = False,
-) -> tuple[list[Listing], str]:
-    results: list[Listing] = []
-    seen_ids: set[str] = set()
-    errors = 0
-    last_err = ""
-
-    for dom, cc, q, extra in jobs:
-        params: dict[str, str] = {
-            "engine": "amazon",
-            "amazon_domain": dom,
-            "language": AMAZON_LANG_BY_DOMAIN.get(dom, "de_DE"),
-            "k": q,
-            "api_key": api_key,
-        }
-        params.update(extra)
-        try:
-            resp = client.get("https://serpapi.com/search.json", params=params, timeout=30.0)
-            resp.raise_for_status()
-            data = resp.json()
-            if data.get("error"):
-                raise RuntimeError(str(data["error"]))
-            for r in data.get("organic_results", []):
-                if r.get("sponsored"):
-                    continue
-                asin = str(r.get("asin") or "").strip().upper()
-                raw_url = str(r.get("link_clean") or r.get("link") or "")
-                lid = asin or raw_url
-                if not lid or lid in seen_ids:
+                classes = card.get("class") or []
+                if "AdHolder" in classes or card.select_one(".puis-sponsored-label-text"):
                     continue
 
+                h2 = card.select_one("h2")
+                if not h2:
+                    continue
+                title = h2.get_text(" ", strip=True)
+                if not title:
+                    continue
+
+                card_text_low = card.get_text(" ", strip=True).lower()
+                if "derzeit nicht verfügbar" in card_text_low or "currently unavailable" in card_text_low:
+                    continue
+
+                raw_p = ""
                 p_val: float | None = None
                 cur = "EUR"
-                raw_p = ""
-                if isinstance(r.get("extracted_price"), (int, float)):
-                    p_val = float(r["extracted_price"])
-                    raw_p = str(r.get("price") or f"{p_val:.2f} €")
-                    _, cur = parse_price(raw_p)
-                else:
-                    raw_p = str(r.get("price") or "")
-                    p_val, cur = parse_price(raw_p)
+                for price_box in card.select(".a-price"):
+                    box_classes = price_box.get("class") or []
+                    if "a-text-price" in box_classes or price_box.get("data-a-strike") == "true":
+                        continue
+                    off = price_box.select_one(".a-offscreen")
+                    if not off:
+                        continue
+                    cand = off.get_text(" ", strip=True)
+                    if not cand or "/" in cand:
+                        continue
+                    parsed_p, parsed_cur = parse_price(cand)
+                    if parsed_p is not None and parsed_p > 0:
+                        raw_p, p_val, cur = cand, parsed_p, parsed_cur
+                        break
 
-                delivery_raw = r.get("delivery") or []
-                if isinstance(delivery_raw, list):
-                    delivery_text = " ".join(str(x) for x in delivery_raw)
-                else:
-                    delivery_text = str(delivery_raw)
+                if p_val is None:
+                    continue
+
+                delivery_el = card.select_one('[data-cy="delivery-recipe"]') or card.select_one(".udm-primary-delivery-message")
+                delivery_text = delivery_el.get_text(" ", strip=True) if delivery_el else ""
+                has_prime = bool(card.select_one("i.a-icon-prime, span[aria-label*='Prime'], i[aria-label*='Prime']"))
                 ship_val, prime_free_note = _parse_amazon_shipping(delivery_text)
-                has_prime = bool(r.get("prime"))
 
                 desc_parts = [x for x in (delivery_text, "Prime" if has_prime else "", "free w/ Prime" if prime_free_note else "") if x]
-                url = f"https://www.{dom}/dp/{asin}" if asin and len(asin) == 10 else clean_url(raw_url)
-                seen_ids.add(lid)
+                seen_ids.add(asin)
                 results.append(
                     Listing(
                         platform="amazon",
-                        listing_id=lid,
-                        title=str(r.get("title") or ""),
+                        listing_id=asin,
+                        title=title,
                         price_eur=p_val,
                         shipping_eur=ship_val,
-                        url=url,
+                        url=f"https://www.{dom}/dp/{asin}",
                         location=f"{dom} (Prime)" if has_prime else dom,
                         country=cc,
                         description=" | ".join(desc_parts),
@@ -1237,24 +1228,109 @@ def fetch_amazon_serpapi(
                         raw_price=raw_p,
                     )
                 )
-        except Exception as exc:
-            errors += 1
-            msg = f"{type(exc).__name__}: {str(exc)[:80]}"
-            if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
-                try:
-                    err_body = exc.response.json().get("error", "")
-                except Exception:
-                    err_body = exc.response.text[:80]
-                msg = f"HTTP {exc.response.status_code}: {str(err_body)[:80]}"
-            last_err = msg
-            if debug:
-                print(f"[amazon-serpapi:{dom}:{q}] {msg}", file=sys.stderr)
+            if idx + 1 < len(jobs):
+                time.sleep(random.uniform(0.85, 1.35))
+
+    if not results:
+        raise PermissionError("Amazon direct HTML returned 0 parseable results (possible bot check)")
+
+    detail = f"direct HTML (free, {len(jobs)}q, {mode})"
+    if rl_note:
+        detail += f" [{rl_note}]"
+    return results, detail, rate_limited
+
+
+def fetch_amazon_serpapi(
+    api_key: str,
+    jobs: list[tuple[str, str, str, dict[str, str]]],
+    mode: str,
+    debug: bool = False,
+) -> tuple[list[Listing], str, bool]:
+    results: list[Listing] = []
+    seen_ids: set[str] = set()
+    errors = 0
+    last_err = ""
+
+    with httpx.Client(follow_redirects=True) as client:
+        for dom, cc, q, extra in jobs:
+            params: dict[str, str] = {
+                "engine": "amazon",
+                "amazon_domain": dom,
+                "language": AMAZON_LANG_BY_DOMAIN.get(dom, "de_DE"),
+                "k": q,
+                "api_key": api_key,
+            }
+            params.update(extra)
+            try:
+                resp = client.get("https://serpapi.com/search.json", params=params, timeout=30.0)
+                resp.raise_for_status()
+                data = resp.json()
+                if data.get("error"):
+                    raise RuntimeError(str(data["error"]))
+                for r in data.get("organic_results", []):
+                    if r.get("sponsored"):
+                        continue
+                    asin = str(r.get("asin") or "").strip().upper()
+                    raw_url = str(r.get("link_clean") or r.get("link") or "")
+                    lid = asin or raw_url
+                    if not lid or lid in seen_ids:
+                        continue
+
+                    p_val: float | None = None
+                    cur = "EUR"
+                    raw_p = ""
+                    if isinstance(r.get("extracted_price"), (int, float)):
+                        p_val = float(r["extracted_price"])
+                        raw_p = str(r.get("price") or f"{p_val:.2f} €")
+                        _, cur = parse_price(raw_p)
+                    else:
+                        raw_p = str(r.get("price") or "")
+                        p_val, cur = parse_price(raw_p)
+
+                    delivery_raw = r.get("delivery") or []
+                    if isinstance(delivery_raw, list):
+                        delivery_text = " ".join(str(x) for x in delivery_raw)
+                    else:
+                        delivery_text = str(delivery_raw)
+                    ship_val, prime_free_note = _parse_amazon_shipping(delivery_text)
+                    has_prime = bool(r.get("prime"))
+
+                    desc_parts = [x for x in (delivery_text, "Prime" if has_prime else "", "free w/ Prime" if prime_free_note else "") if x]
+                    url = f"https://www.{dom}/dp/{asin}" if asin and len(asin) == 10 else clean_url(raw_url)
+                    seen_ids.add(lid)
+                    results.append(
+                        Listing(
+                            platform="amazon",
+                            listing_id=lid,
+                            title=str(r.get("title") or ""),
+                            price_eur=p_val,
+                            shipping_eur=ship_val,
+                            url=url,
+                            location=f"{dom} (Prime)" if has_prime else dom,
+                            country=cc,
+                            description=" | ".join(desc_parts),
+                            currency=cur,
+                            raw_price=raw_p,
+                        )
+                    )
+            except Exception as exc:
+                errors += 1
+                msg = f"{type(exc).__name__}: {str(exc)[:80]}"
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+                    try:
+                        err_body = exc.response.json().get("error", "")
+                    except Exception:
+                        err_body = exc.response.text[:80]
+                    msg = f"HTTP {exc.response.status_code}: {str(err_body)[:80]}"
+                last_err = msg
+                if debug:
+                    print(f"[amazon-serpapi:{dom}:{q}] {msg}", file=sys.stderr)
 
     if errors and errors == len(jobs) and not results:
         raise RuntimeError(last_err or "all Amazon SerpApi queries failed")
 
     note = f"SerpApi ({len(jobs)}q, {mode})" + (f", {errors} failed ({last_err})" if errors else "")
-    return results, note
+    return results, note, False
 
 
 # ---------------------------------------------------------------------------
@@ -1263,89 +1339,89 @@ def fetch_amazon_serpapi(
 
 
 def fetch_ebay(
-    client: httpx.Client,
     api_key: str,
     jobs: list[tuple[str, str, str, dict[str, str]]],
     mode: str,
     debug: bool = False,
-) -> tuple[list[Listing], str]:
+) -> tuple[list[Listing], str, bool]:
     results: list[Listing] = []
     seen_ids: set[str] = set()
     errors = 0
     last_err = ""
 
-    for dom, cc, q, extra in jobs:
-        params: dict[str, str] = {
-            "engine": "ebay",
-            "ebay_domain": dom,
-            "_nkw": q,
-            "LH_PrefLoc": "1",
-            "_sop": "10",
-            "api_key": api_key,
-        }
-        params.update(extra)
-        try:
-            resp = client.get("https://serpapi.com/search.json", params=params, timeout=30.0)
-            resp.raise_for_status()
-            data = resp.json()
-            if data.get("error"):
-                raise RuntimeError(str(data["error"]))
-            for r in data.get("organic_results", []):
-                pid = str(r.get("product_id") or r.get("link") or "")
-                if not pid or pid in seen_ids:
-                    continue
-                seen_ids.add(pid)
-                p_val, cur = parse_price(r.get("price"))
-                ship_val, _ = parse_price(r.get("shipping"))
+    with httpx.Client(follow_redirects=True) as client:
+        for dom, cc, q, extra in jobs:
+            params: dict[str, str] = {
+                "engine": "ebay",
+                "ebay_domain": dom,
+                "_nkw": q,
+                "LH_PrefLoc": "1",
+                "_sop": "10",
+                "api_key": api_key,
+            }
+            params.update(extra)
+            try:
+                resp = client.get("https://serpapi.com/search.json", params=params, timeout=30.0)
+                resp.raise_for_status()
+                data = resp.json()
+                if data.get("error"):
+                    raise RuntimeError(str(data["error"]))
+                for r in data.get("organic_results", []):
+                    pid = str(r.get("product_id") or r.get("link") or "")
+                    if not pid or pid in seen_ids:
+                        continue
+                    seen_ids.add(pid)
+                    p_val, cur = parse_price(r.get("price"))
+                    ship_val, _ = parse_price(r.get("shipping"))
 
-                exts = " ".join(str(x) for x in (r.get("extensions") or []) if isinstance(x, str))
-                raw_loc = str(r.get("location") or r.get("item_location") or "").strip()
-                loc_str = " | ".join(x for x in (dom, raw_loc) if x)
-                is_auction = extra.get("LH_Auction") == "1" or bool(re.search(r"\b(gebot|bid|enchère|offerte)\b", exts, re.I))
-                is_parts_query = extra.get("LH_ItemCondition") == "7000"
-                desc_parts = [str(x) for x in (r.get("subtitle"), r.get("condition"), exts) if x]
-                if is_parts_query and "defekt" not in " ".join(desc_parts).lower():
-                    desc_parts.append("defekt")
-                if is_auction:
-                    desc_parts.append("[AUCTION]")
+                    exts = " ".join(str(x) for x in (r.get("extensions") or []) if isinstance(x, str))
+                    raw_loc = str(r.get("location") or r.get("item_location") or "").strip()
+                    loc_str = " | ".join(x for x in (dom, raw_loc) if x)
+                    is_auction = extra.get("LH_Auction") == "1" or bool(re.search(r"\b(gebot|bid|enchère|offerte)\b", exts, re.I))
+                    is_parts_query = extra.get("LH_ItemCondition") == "7000"
+                    desc_parts = [str(x) for x in (r.get("subtitle"), r.get("condition"), exts) if x]
+                    if is_parts_query and "defekt" not in " ".join(desc_parts).lower():
+                        desc_parts.append("defekt")
+                    if is_auction:
+                        desc_parts.append("[AUCTION]")
 
-                results.append(
-                    Listing(
-                        platform="ebay",
-                        listing_id=pid,
-                        title=str(r.get("title") or ""),
-                        price_eur=p_val,
-                        shipping_eur=ship_val,
-                        url=clean_url(str(r.get("link") or "")),
-                        location=loc_str,
-                        country=cc if not raw_loc else "",
-                        description=" ".join(desc_parts),
-                        currency=cur,
-                        raw_price=str(
-                            r.get("price", {}).get("raw", "")
-                            if isinstance(r.get("price"), dict)
-                            else r.get("price", "")
-                        ),
+                    results.append(
+                        Listing(
+                            platform="ebay",
+                            listing_id=pid,
+                            title=str(r.get("title") or ""),
+                            price_eur=p_val,
+                            shipping_eur=ship_val,
+                            url=clean_url(str(r.get("link") or "")),
+                            location=loc_str,
+                            country=cc if not raw_loc else "",
+                            description=" ".join(desc_parts),
+                            currency=cur,
+                            raw_price=str(
+                                r.get("price", {}).get("raw", "")
+                                if isinstance(r.get("price"), dict)
+                                else r.get("price", "")
+                            ),
+                        )
                     )
-                )
-        except Exception as exc:
-            errors += 1
-            msg = f"{type(exc).__name__}: {str(exc)[:80]}"
-            if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
-                try:
-                    err_body = exc.response.json().get("error", "")
-                except Exception:
-                    err_body = exc.response.text[:80]
-                msg = f"HTTP {exc.response.status_code}: {str(err_body)[:80]}"
-            last_err = msg
-            if debug:
-                print(f"[ebay:{dom}:{q}] {msg}", file=sys.stderr)
+            except Exception as exc:
+                errors += 1
+                msg = f"{type(exc).__name__}: {str(exc)[:80]}"
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+                    try:
+                        err_body = exc.response.json().get("error", "")
+                    except Exception:
+                        err_body = exc.response.text[:80]
+                    msg = f"HTTP {exc.response.status_code}: {str(err_body)[:80]}"
+                last_err = msg
+                if debug:
+                    print(f"[ebay:{dom}:{q}] {msg}", file=sys.stderr)
 
     if errors and errors == len(jobs) and not results:
         raise RuntimeError(last_err or "all eBay queries failed")
 
     note = f"{len(jobs)} queries ({mode})" + (f", {errors} failed ({last_err})" if errors else "")
-    return results, note
+    return results, note, False
 
 
 # ---------------------------------------------------------------------------
@@ -1400,101 +1476,104 @@ def _extract_location(d: dict[str, Any], fallback: str) -> str:
     return _extract_str(d, "city", "place", "town", "region", "country") or fallback
 
 
-def fetch_vinted_apify(client: httpx.Client, token: str, queries: list[str]) -> tuple[list[Listing], str]:
+def fetch_vinted_apify(token: str, queries: list[str]) -> tuple[list[Listing], str, bool]:
     batches = [["de", "fr", "it", "nl", "es"], ["be", "at"]]
     results: list[Listing] = []
     seen: set[str] = set()
 
-    for q in queries:
-        for countries in batches:
+    with httpx.Client(follow_redirects=True) as client:
+        for q in queries:
+            for countries in batches:
+                rows = run_apify_actor(
+                    client,
+                    token,
+                    "kazkn/vinted-smart-scraper",
+                    {
+                        "workflowPreset": "QUICK_SEARCH",
+                        "query": q,
+                        "countries": countries,
+                        "maxItems": 25,
+                    },
+                )
+                for r in rows:
+                    if r.get("recordType") == "ARBITRAGE_SUMMARY":
+                        continue
+                    url = _extract_str(r, "url", "itemUrl", "link")
+                    lid = _extract_str(r, "id", "itemId") or url
+                    if not lid or lid in seen:
+                        continue
+                    seen.add(lid)
+                    p_val, cur, raw_p = extract_any_price_from_dict(r)
+                    cc = _extract_str(r, "country", "countryCode").upper()
+                    results.append(
+                        Listing(
+                            platform="vinted",
+                            listing_id=lid,
+                            title=_extract_str(r, "title", "name"),
+                            price_eur=p_val,
+                            shipping_eur=None,
+                            url=url,
+                            location=cc or "EU",
+                            country=cc,
+                            description=_extract_str(r, "description", "brand", "condition"),
+                            currency=str(r.get("currency") or cur).upper(),
+                            raw_price=raw_p,
+                        )
+                    )
+    return results, "Apify 7 EU countries", False
+
+
+def fetch_subito(token: str, urls: list[str]) -> tuple[list[Listing], str, bool]:
+    results: list[Listing] = []
+    seen: set[str] = set()
+    with httpx.Client(follow_redirects=True) as client:
+        for search_url in urls:
             rows = run_apify_actor(
                 client,
                 token,
-                "kazkn/vinted-smart-scraper",
-                {
-                    "workflowPreset": "QUICK_SEARCH",
-                    "query": q,
-                    "countries": countries,
-                    "maxItems": 25,
-                },
+                "azzouzana/subito-scraper-pro-by-search-url",
+                {"searchUrl": search_url, "maxItems": 25},
             )
             for r in rows:
-                if r.get("recordType") == "ARBITRAGE_SUMMARY":
-                    continue
-                url = _extract_str(r, "url", "itemUrl", "link")
-                lid = _extract_str(r, "id", "itemId") or url
+                url = _extract_str(r, "url", "link", "adUrl")
+                lid = _extract_str(r, "id", "urn", "adId") or url
                 if not lid or lid in seen:
                     continue
                 seen.add(lid)
                 p_val, cur, raw_p = extract_any_price_from_dict(r)
-                cc = _extract_str(r, "country", "countryCode").upper()
+                if p_val is None and isinstance(r.get("features"), dict):
+                    p_val, cur = parse_price(r["features"].get("price"))
+                    raw_p = str(r["features"].get("price") or "")
                 results.append(
                     Listing(
-                        platform="vinted",
+                        platform="subito",
                         listing_id=lid,
-                        title=_extract_str(r, "title", "name"),
+                        title=_extract_str(r, "title", "subject", "name"),
                         price_eur=p_val,
                         shipping_eur=None,
                         url=url,
-                        location=cc or "EU",
-                        country=cc,
-                        description=_extract_str(r, "description", "brand", "condition"),
-                        currency=str(r.get("currency") or cur).upper(),
+                        location=_extract_location(r, "IT"),
+                        country="IT",
+                        description=_extract_str(r, "description", "body"),
+                        currency=cur,
                         raw_price=raw_p,
                     )
                 )
-    return results, "Apify 7 EU countries"
+    return results, f"IT ({len(urls)} search URLs)", False
 
 
-def fetch_subito(client: httpx.Client, token: str, urls: list[str]) -> tuple[list[Listing], str]:
-    results: list[Listing] = []
-    seen: set[str] = set()
-    for search_url in urls:
+def fetch_leboncoin(token: str, urls: list[str]) -> tuple[list[Listing], str, bool]:
+    with httpx.Client(follow_redirects=True) as client:
         rows = run_apify_actor(
             client,
             token,
-            "azzouzana/subito-scraper-pro-by-search-url",
-            {"searchUrl": search_url, "maxItems": 25},
+            "saswave/advanced-leboncoin-scraper",
+            {
+                "search_urls": urls,
+                "products_url": [],
+                "max_items": 25,
+            },
         )
-        for r in rows:
-            url = _extract_str(r, "url", "link", "adUrl")
-            lid = _extract_str(r, "id", "urn", "adId") or url
-            if not lid or lid in seen:
-                continue
-            seen.add(lid)
-            p_val, cur, raw_p = extract_any_price_from_dict(r)
-            if p_val is None and isinstance(r.get("features"), dict):
-                p_val, cur = parse_price(r["features"].get("price"))
-                raw_p = str(r["features"].get("price") or "")
-            results.append(
-                Listing(
-                    platform="subito",
-                    listing_id=lid,
-                    title=_extract_str(r, "title", "subject", "name"),
-                    price_eur=p_val,
-                    shipping_eur=None,
-                    url=url,
-                    location=_extract_location(r, "IT"),
-                    country="IT",
-                    description=_extract_str(r, "description", "body"),
-                    currency=cur,
-                    raw_price=raw_p,
-                )
-            )
-    return results, f"IT ({len(urls)} search URLs)"
-
-
-def fetch_leboncoin(client: httpx.Client, token: str, urls: list[str]) -> tuple[list[Listing], str]:
-    rows = run_apify_actor(
-        client,
-        token,
-        "saswave/advanced-leboncoin-scraper",
-        {
-            "search_urls": urls,
-            "products_url": [],
-            "max_items": 25,
-        },
-    )
     results: list[Listing] = []
     seen: set[str] = set()
     for r in rows:
@@ -1524,7 +1603,7 @@ def fetch_leboncoin(client: httpx.Client, token: str, urls: list[str]) -> tuple[
                 raw_price=str(price_raw or ""),
             )
         )
-    return results, f"FR ({len(urls)} search URLs)"
+    return results, f"FR ({len(urls)} search URLs)", False
 
 
 # ---------------------------------------------------------------------------
@@ -1534,9 +1613,10 @@ def fetch_leboncoin(client: httpx.Client, token: str, urls: list[str]) -> tuple[
 
 def _fmt_ai_cell(b: Listing, ai_queued: bool = False) -> str:
     if b.ai_score is None:
-        return "⏳" if ai_queued else "—"
-    mark = "✓" if b.ai_confirmed is not False else "✗"
-    return f"{mark} {b.ai_score}/10"
+        return "queued" if ai_queued else "-"
+    if b.ai_confirmed is False:
+        return f"rej {b.ai_score}/10"
+    return f"{b.ai_score}/10"
 
 
 def render_markdown(
@@ -1575,7 +1655,7 @@ def render_markdown(
         if fixer_picks:
             lines += [
                 "",
-                f"## ⚙️ Cheap Fixer Picks ({len(fixer_picks)})",
+                f"## Cheap Fixer Picks ({len(fixer_picks)})",
                 "",
                 "| AI | Total (€) | Limit (€) | Platform | Notes | Title | Link |",
                 "| :---: | ---: | ---: | :--- | :--- | :--- | :--- |",
@@ -1600,13 +1680,12 @@ def render_markdown(
             "| ---: | :---: | :--- | ---: | ---: | ---: | :--- | :--- | :--- |",
         ]
         for idx, b in enumerate(bargains, 1):
-            drop_tag = f" 🔥-€{b.price_drop_eur:.0f}" if b.price_drop_eur > 0 else ""
-            cog_tag = " ⚙️" if b.is_fixer_pick else ""
+            drop_tag = f" -€{b.price_drop_eur:.0f}" if b.price_drop_eur > 0 else ""
             ship_mark = "~" if b.shipping_estimated else ""
             safe_title = b.title.replace("|", "/")[:55]
             notes_str = ", ".join(b.notes[:2]) if b.notes else b.location[:22]
             lines.append(
-                f"| {idx} | {_fmt_ai_cell(b, ai_queued_count > 0)} | **{b.matched_category}**{cog_tag}{drop_tag} — {safe_title} | "
+                f"| {idx} | {_fmt_ai_cell(b, ai_queued_count > 0)} | **{b.matched_category}**{drop_tag} — {safe_title} | "
                 f"{ship_mark}€{b.total_eur:.2f} | €{b.threshold_eur:.0f} | "
                 f"{b.discount_pct:.0f}% | {b.platform} | {notes_str} | [Open]({b.url}) |"
             )
@@ -1615,7 +1694,7 @@ def render_markdown(
         for idx, b in enumerate(bargains[:8], 1):
             notes_str = f" · _{', '.join(b.notes)}_" if b.notes else ""
             drop_str = f" (**PRICE DROP -€{b.price_drop_eur:.2f}!**)" if b.price_drop_eur > 0 else ""
-            ai_hdr = f" · ★ **{b.ai_score}/10** ({b.ai_verdict})" if b.ai_score is not None else ""
+            ai_hdr = f" · **{b.ai_score}/10** ({b.ai_verdict})" if b.ai_score is not None else ""
             lines += [
                 f"### {idx}. {b.matched_category} — €{b.total_eur:.2f} (max €{b.threshold_eur:.0f}, -{b.discount_pct:.0f}%){ai_hdr}{drop_str}",
                 f"- **Title:** {b.title}",
@@ -1632,7 +1711,7 @@ def render_markdown(
     if rejected_ai:
         lines += [
             "",
-            f"## 🚫 Filtered Out by Gemini Webpage Check ({len(rejected_ai)})",
+            f"## Filtered Out by Gemini Webpage Check ({len(rejected_ai)})",
             "",
             "| AI | Total (€) | Platform | Reason | Title | Link |",
             "| :---: | ---: | :--- | :--- | :--- | :--- |",
@@ -1691,9 +1770,8 @@ def send_notifications(
     summary_lines = []
     for b in top:
         drop = f" [DROP -€{b.price_drop_eur:.0f}]" if b.price_drop_eur > 0 else ""
-        cog = " ⚙️" if b.is_fixer_pick else ""
         if b.ai_score is not None:
-            ai_tag = f"[★{b.ai_score}/10] "
+            ai_tag = f"[{b.ai_score}/10] "
         elif tag_unverified:
             ai_tag = "[unverified] "
         else:
@@ -1701,7 +1779,7 @@ def send_notifications(
         limit_str = f" (≤€{b.threshold_eur:.0f})" if b.threshold_eur > 0 else ""
         ai_line = f"\n  AI: {b.ai_reason}" if b.ai_reason else ""
         summary_lines.append(
-            f"• {ai_tag}{b.matched_category}{cog}{drop}: €{b.total_eur:.0f}{limit_str} "
+            f"• {ai_tag}{b.matched_category}{drop}: €{b.total_eur:.0f}{limit_str} "
             f"[{b.platform}] {b.title[:55]}{ai_line}\n  {b.url}"
         )
     body = "\n".join(summary_lines)
@@ -1865,10 +1943,12 @@ def run_ai_worker(profile: HuntProfile, args: argparse.Namespace, secrets: dict[
                         f"verified={len(verified_map)} notified={len(to_notify)}",
                         flush=True,
                     )
+                    if get_cooldown_remaining("gemini") > 0:
+                        break
                     continue
 
                 # 2. Silently backfill older unrated deals in small batches (re-checking priority queue between batches)
-                if backfill_remaining > 0:
+                if backfill_remaining > 0 and get_cooldown_remaining("gemini") <= 0:
                     batch_limit = min(args.ai_batch_size, backfill_remaining)
                     backfill_items = db.get_unverified_bargains(
                         profile,
@@ -1915,6 +1995,153 @@ def run_ai_worker(profile: HuntProfile, args: argparse.Namespace, secrets: dict[
 
 
 # ---------------------------------------------------------------------------
+# Parallel Platform Fetch Dispatcher
+# ---------------------------------------------------------------------------
+
+
+def _fetch_single_platform(
+    plat: str,
+    profile: HuntProfile,
+    args: argparse.Namespace,
+    secrets: dict[str, str],
+) -> tuple[PlatformStatus, list[Listing], bool]:
+    st = PlatformStatus(platform=plat, status="OK")
+    cooldown = get_cooldown_remaining(plat)
+    if cooldown > 0:
+        st.status = "COOLDOWN"
+        st.detail = f"paused {_fmt_wait(cooldown)} (rate-limit backoff)"
+        return st, [], True
+
+    try:
+        if plat == "kleinanzeigen":
+            if not profile.kleinanzeigen_queries:
+                st.status, st.detail = "SKIPPED", "no queries configured"
+                return st, [], False
+            items, st.detail, rl = fetch_kleinanzeigen(
+                profile.kleinanzeigen_queries,
+                min_price=profile.kleinanzeigen_min_price,
+                debug=args.debug,
+            )
+            return st, items, rl
+
+        if plat == "willhaben":
+            if not profile.willhaben_queries:
+                st.status, st.detail = "SKIPPED", "no queries configured"
+                return st, [], False
+            items, st.detail, rl = fetch_willhaben_direct(profile.willhaben_queries)
+            return st, items, rl
+
+        if plat == "marktplaats":
+            if not profile.adevinta_queries:
+                st.status, st.detail = "SKIPPED", "no queries configured"
+                return st, [], False
+            items, st.detail, rl = fetch_adevinta_direct(
+                "marktplaats", "www.marktplaats.nl", "NL", profile.adevinta_queries
+            )
+            return st, items, rl
+
+        if plat == "2dehands":
+            if not profile.adevinta_queries:
+                st.status, st.detail = "SKIPPED", "no queries configured"
+                return st, [], False
+            items, st.detail, rl = fetch_adevinta_direct(
+                "2dehands", "www.2dehands.be", "BE", profile.adevinta_queries
+            )
+            return st, items, rl
+
+        if plat == "vinted":
+            if not profile.vinted_queries and not profile.vinted_apify_queries:
+                st.status, st.detail = "SKIPPED", "no queries configured"
+                return st, [], False
+            try:
+                items, st.detail, rl = fetch_vinted_direct(profile.vinted_queries)
+                return st, items, rl
+            except Exception as direct_err:
+                tok = secrets.get("APIFY_TOKEN", "")
+                if tok and profile.vinted_apify_queries and not args.skip_apify and not args.free_only:
+                    items, st.detail, rl = fetch_vinted_apify(tok, profile.vinted_apify_queries)
+                    return st, items, rl
+                if isinstance(direct_err, RateLimitError):
+                    st.status = "COOLDOWN"
+                    st.detail = f"rate-limited: {str(direct_err)[:75]}"
+                    return st, [], True
+                st.status = "SKIPPED"
+                st.detail = f"direct blocked ({str(direct_err)[:70]}); no Apify fallback"
+                return st, [], False
+
+        if plat == "amazon":
+            jobs = profile.amazon_jobs.get(args.ebay_mode) or profile.amazon_jobs.get("compact") or []
+            if not jobs:
+                st.status, st.detail = "SKIPPED", "no Amazon jobs configured"
+                return st, [], False
+            try:
+                items, st.detail, rl = fetch_amazon_direct(jobs, mode=args.ebay_mode, debug=args.debug)
+                return st, items, rl
+            except Exception as direct_err:
+                key = secrets.get("SERPAPI_API_KEY", "")
+                if key and not args.free_only:
+                    items, st.detail, rl = fetch_amazon_serpapi(key, jobs, mode=args.ebay_mode, debug=args.debug)
+                    return st, items, rl
+                if isinstance(direct_err, RateLimitError):
+                    st.status = "COOLDOWN"
+                    st.detail = f"rate-limited: {str(direct_err)[:75]}"
+                    return st, [], True
+                st.status = "SKIPPED"
+                st.detail = f"direct blocked ({str(direct_err)[:70]}); {'--free-only active' if args.free_only else 'missing SERPAPI_API_KEY'}"
+                return st, [], False
+
+        if plat == "ebay":
+            jobs = profile.ebay_jobs.get(args.ebay_mode) or profile.ebay_jobs.get("compact") or []
+            if not jobs:
+                st.status, st.detail = "SKIPPED", "no eBay jobs configured"
+                return st, [], False
+            key = secrets.get("SERPAPI_API_KEY", "")
+            if not key:
+                st.status, st.detail = "SKIPPED", "missing SERPAPI_API_KEY"
+                return st, [], False
+            items, st.detail, rl = fetch_ebay(key, jobs, mode=args.ebay_mode, debug=args.debug)
+            return st, items, rl
+
+        if plat == "subito":
+            if not profile.subito_urls:
+                st.status, st.detail = "SKIPPED", "no Subito URLs configured"
+                return st, [], False
+            tok = secrets.get("APIFY_TOKEN", "")
+            if not tok:
+                st.status, st.detail = "SKIPPED", "missing APIFY_TOKEN"
+                return st, [], False
+            items, st.detail, rl = fetch_subito(tok, profile.subito_urls)
+            return st, items, rl
+
+        if plat == "leboncoin":
+            if not profile.leboncoin_urls:
+                st.status, st.detail = "SKIPPED", "no Leboncoin URLs configured"
+                return st, [], False
+            tok = secrets.get("APIFY_TOKEN", "")
+            if not tok:
+                st.status, st.detail = "SKIPPED", "missing APIFY_TOKEN"
+                return st, [], False
+            items, st.detail, rl = fetch_leboncoin(tok, profile.leboncoin_urls)
+            return st, items, rl
+
+        st.status, st.detail = "SKIPPED", "unknown platform"
+        return st, [], False
+    except ApifyQuotaError as qerr:
+        st.status = "SKIPPED"
+        st.detail = str(qerr)
+        return st, [], False
+    except RateLimitError as rl:
+        wait_s = record_rate_limit(plat, rl.reason, retry_after=rl.retry_after)
+        st.status = "COOLDOWN"
+        st.detail = f"paused {_fmt_wait(wait_s)} ({rl.reason})"
+        return st, [], True
+    except Exception as exc:
+        st.status = "ERROR"
+        st.detail = f"{type(exc).__name__}: {str(exc)[:90]}"
+        return st, [], False
+
+
+# ---------------------------------------------------------------------------
 # Sweep Orchestrator & CLI
 # ---------------------------------------------------------------------------
 
@@ -1939,210 +2166,99 @@ def run_sweep(
     notify_bargains: list[Listing] = []
     near_misses: list[Listing] = []
     make_offers: list[Listing] = []
-    apify_exhausted = False
 
-    with httpx.Client(follow_redirects=True) as client:
-        for plat in selected:
-            st = PlatformStatus(platform=plat, status="OK")
-            raw_items: list[Listing] = []
-            try:
-                if plat == "kleinanzeigen":
-                    if not profile.kleinanzeigen_queries:
-                        st.status, st.detail = "SKIPPED", "no queries configured"
-                        statuses.append(st)
-                        continue
-                    raw_items, st.detail = fetch_kleinanzeigen(
-                        client,
-                        profile.kleinanzeigen_queries,
-                        min_price=profile.kleinanzeigen_min_price,
-                        debug=args.debug,
+    # Scrape all independent platforms concurrently while keeping gentle pacing inside each domain
+    results_by_plat: dict[str, tuple[PlatformStatus, list[Listing], bool]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, len(selected))) as pool:
+        future_map = {
+            pool.submit(_fetch_single_platform, plat, profile, args, secrets): plat
+            for plat in selected
+        }
+        for fut in as_completed(future_map):
+            plat = future_map[fut]
+            results_by_plat[plat] = fut.result()
+
+    # Process DB writes strictly on the main thread to avoid SQLite contention
+    for plat in selected:
+        st, raw_items, rate_limited = results_by_plat[plat]
+        if rate_limited and st.status == "OK":
+            st.status = "COOLDOWN"
+        if not rate_limited and st.status == "OK" and raw_items:
+            clear_rate_limit(plat)
+
+        st.raw_hits = len(raw_items)
+        for item in raw_items:
+            is_bargain, reason = profile.classify(item)
+            should_alert, drop = db.record_and_check_new(
+                item,
+                is_bargain,
+                queue_ai_notify=queue_ai_notify,
+            )
+            if is_bargain:
+                st.bargains += 1
+                item.price_drop_eur = drop
+                item.is_new = should_alert
+                if should_alert:
+                    st.new_bargains += 1
+                    notify_bargains.append(item)
+                if args.include_seen or should_alert:
+                    display_bargains.append(item)
+            else:
+                if profile.show_make_offers and item.is_make_offer and item.matched_category:
+                    make_offers.append(item)
+                elif (
+                    profile.show_near_misses
+                    and item.matched_category
+                    and item.threshold_eur > 0
+                    and 0 < item.total_eur <= item.threshold_eur * profile.near_miss_factor
+                ):
+                    near_misses.append(item)
+                if args.debug and reason not in profile.debug_ignore_reasons:
+                    print(
+                        f"[debug:{plat}] €{item.price_eur} | {item.title[:55]} -> {reason}",
+                        file=sys.stderr,
                     )
-                elif plat == "willhaben":
-                    if not profile.willhaben_queries:
-                        st.status, st.detail = "SKIPPED", "no queries configured"
-                        statuses.append(st)
-                        continue
-                    raw_items, st.detail = fetch_willhaben_direct(client, profile.willhaben_queries)
-                elif plat == "marktplaats":
-                    if not profile.adevinta_queries:
-                        st.status, st.detail = "SKIPPED", "no queries configured"
-                        statuses.append(st)
-                        continue
-                    raw_items, st.detail = fetch_adevinta_direct(
-                        client, "marktplaats", "www.marktplaats.nl", "NL", profile.adevinta_queries
-                    )
-                elif plat == "2dehands":
-                    if not profile.adevinta_queries:
-                        st.status, st.detail = "SKIPPED", "no queries configured"
-                        statuses.append(st)
-                        continue
-                    raw_items, st.detail = fetch_adevinta_direct(
-                        client, "2dehands", "www.2dehands.be", "BE", profile.adevinta_queries
-                    )
-                elif plat == "vinted":
-                    if not profile.vinted_queries and not profile.vinted_apify_queries:
-                        st.status, st.detail = "SKIPPED", "no queries configured"
-                        statuses.append(st)
-                        continue
-                    try:
-                        raw_items, st.detail = fetch_vinted_direct(profile.vinted_queries)
-                    except Exception as direct_err:
-                        tok = secrets.get("APIFY_TOKEN", "")
-                        if tok and profile.vinted_apify_queries and not args.skip_apify and not args.free_only and not apify_exhausted:
-                            raw_items, st.detail = fetch_vinted_apify(client, tok, profile.vinted_apify_queries)
-                        else:
-                            st.status = "SKIPPED"
-                            st.detail = f"direct blocked ({str(direct_err)[:70]}); no Apify fallback"
-                            statuses.append(st)
-                            continue
-                elif plat == "amazon":
-                    jobs = profile.amazon_jobs.get(args.ebay_mode) or profile.amazon_jobs.get("compact") or []
-                    if not jobs:
-                        st.status, st.detail = "SKIPPED", "no Amazon jobs configured"
-                        statuses.append(st)
-                        continue
-                    try:
-                        raw_items, st.detail = fetch_amazon_direct(client, jobs, mode=args.ebay_mode, debug=args.debug)
-                    except Exception as direct_err:
-                        key = secrets.get("SERPAPI_API_KEY", "")
-                        if key and not args.free_only:
-                            raw_items, st.detail = fetch_amazon_serpapi(client, key, jobs, mode=args.ebay_mode, debug=args.debug)
-                        else:
-                            st.status = "SKIPPED"
-                            st.detail = f"direct blocked ({str(direct_err)[:70]}); {'--free-only active' if args.free_only else 'missing SERPAPI_API_KEY'}"
-                            statuses.append(st)
-                            continue
-                elif plat == "ebay":
-                    jobs = profile.ebay_jobs.get(args.ebay_mode) or profile.ebay_jobs.get("compact") or []
-                    if not jobs:
-                        st.status, st.detail = "SKIPPED", "no eBay jobs configured"
-                        statuses.append(st)
-                        continue
-                    key = secrets.get("SERPAPI_API_KEY", "")
-                    if not key:
-                        st.status, st.detail = "SKIPPED", "missing SERPAPI_API_KEY"
-                        statuses.append(st)
-                        continue
-                    raw_items, st.detail = fetch_ebay(client, key, jobs, mode=args.ebay_mode, debug=args.debug)
-                elif plat == "subito":
-                    if not profile.subito_urls:
-                        st.status, st.detail = "SKIPPED", "no Subito URLs configured"
-                        statuses.append(st)
-                        continue
-                    if apify_exhausted:
-                        st.status, st.detail = "SKIPPED", "Apify 402 (credits exhausted)"
-                        statuses.append(st)
-                        continue
-                    tok = secrets.get("APIFY_TOKEN", "")
-                    if not tok:
-                        st.status, st.detail = "SKIPPED", "missing APIFY_TOKEN"
-                        statuses.append(st)
-                        continue
-                    raw_items, st.detail = fetch_subito(client, tok, profile.subito_urls)
-                elif plat == "leboncoin":
-                    if not profile.leboncoin_urls:
-                        st.status, st.detail = "SKIPPED", "no Leboncoin URLs configured"
-                        statuses.append(st)
-                        continue
-                    if apify_exhausted:
-                        st.status, st.detail = "SKIPPED", "Apify 402 (credits exhausted)"
-                        statuses.append(st)
-                        continue
-                    tok = secrets.get("APIFY_TOKEN", "")
-                    if not tok:
-                        st.status, st.detail = "SKIPPED", "missing APIFY_TOKEN"
-                        statuses.append(st)
-                        continue
-                    raw_items, st.detail = fetch_leboncoin(client, tok, profile.leboncoin_urls)
-                else:
-                    st.status, st.detail = "SKIPPED", "unknown platform"
-                    statuses.append(st)
-                    continue
-            except ApifyQuotaError as qerr:
-                apify_exhausted = True
-                st.status = "SKIPPED"
-                st.detail = str(qerr)
-                statuses.append(st)
+
+        statuses.append(st)
+
+    rank_fn = profile.rank_score or (lambda x: x.discount_pct + (12.0 if x.price_drop_eur > 0 else 0.0))
+    display_bargains.sort(key=rank_fn, reverse=True)
+    notify_bargains.sort(key=rank_fn, reverse=True)
+    near_misses.sort(key=lambda x: (x.total_eur / x.threshold_eur) if x.threshold_eur else 99.0)
+
+    ai_queued_count = 0
+    if use_bg_ai:
+        ai_queued_count = db.count_unverified_bargains(max_attempts=3)
+        if ai_queued_count > 0 and get_cooldown_remaining("gemini") <= 0:
+            spawn_ai_worker(profile.name, db_path, args)
+    elif gemini_keys and args.ai_max > 0:
+        models = list(DEFAULT_GEMINI_MODELS)
+        if args.ai_model:
+            models = [args.ai_model] + [m for m in models if m != args.ai_model]
+
+        primary_pool = list(display_bargains) if args.ai_all else list(notify_bargains)
+        to_verify: list[Listing] = []
+        queued_keys: set[str] = set()
+        for item in primary_pool:
+            if len(to_verify) >= args.ai_max:
+                break
+            if item.ai_score is not None and not item.is_new and not args.ai_all:
                 continue
-            except Exception as exc:
-                st.status = "ERROR"
-                st.detail = f"{type(exc).__name__}: {str(exc)[:90]}"
-                statuses.append(st)
+            if item.canonical_key in queued_keys:
                 continue
+            queued_keys.add(item.canonical_key)
+            to_verify.append(item)
 
-            st.raw_hits = len(raw_items)
-            for item in raw_items:
-                is_bargain, reason = profile.classify(item)
-                should_alert, drop = db.record_and_check_new(
-                    item,
-                    is_bargain,
-                    queue_ai_notify=queue_ai_notify,
-                )
-                if is_bargain:
-                    st.bargains += 1
-                    item.price_drop_eur = drop
-                    item.is_new = should_alert
-                    if should_alert:
-                        st.new_bargains += 1
-                        notify_bargains.append(item)
-                    if args.include_seen or should_alert:
-                        display_bargains.append(item)
-                else:
-                    if profile.show_make_offers and item.is_make_offer and item.matched_category:
-                        make_offers.append(item)
-                    elif (
-                        profile.show_near_misses
-                        and item.matched_category
-                        and item.threshold_eur > 0
-                        and 0 < item.total_eur <= item.threshold_eur * profile.near_miss_factor
-                    ):
-                        near_misses.append(item)
-                    if args.debug and reason not in profile.debug_ignore_reasons:
-                        print(
-                            f"[debug:{plat}] €{item.price_eur} | {item.title[:55]} -> {reason}",
-                            file=sys.stderr,
-                        )
+        remaining = args.ai_max - len(to_verify)
+        if remaining > 0:
+            to_verify.extend(
+                db.get_unverified_bargains(profile, remaining, queued_keys, max_age_hours=72, max_attempts=3)
+            )
 
-            statuses.append(st)
-
-        rank_fn = profile.rank_score or (lambda x: x.discount_pct + (12.0 if x.price_drop_eur > 0 else 0.0))
-        display_bargains.sort(key=rank_fn, reverse=True)
-        notify_bargains.sort(key=rank_fn, reverse=True)
-        near_misses.sort(key=lambda x: (x.total_eur / x.threshold_eur) if x.threshold_eur else 99.0)
-
-        ai_queued_count = 0
-        if use_bg_ai:
-            ai_queued_count = db.count_unverified_bargains(max_attempts=3)
-            if ai_queued_count > 0:
-                spawn_ai_worker(profile.name, db_path, args)
-        elif gemini_keys and args.ai_max > 0:
-            # Foreground/interactive mode: verify synchronously so stdout report includes ratings
-            models = list(DEFAULT_GEMINI_MODELS)
-            if args.ai_model:
-                models = [args.ai_model] + [m for m in models if m != args.ai_model]
-
-            primary_pool = list(display_bargains) if args.ai_all else list(notify_bargains)
-            to_verify: list[Listing] = []
-            queued_keys: set[str] = set()
-            for item in primary_pool:
-                if len(to_verify) >= args.ai_max:
-                    break
-                if item.ai_score is not None and not item.is_new and not args.ai_all:
-                    continue
-                if item.canonical_key in queued_keys:
-                    continue
-                queued_keys.add(item.canonical_key)
-                to_verify.append(item)
-
-            remaining = args.ai_max - len(to_verify)
-            if remaining > 0:
-                to_verify.extend(
-                    db.get_unverified_bargains(profile, remaining, queued_keys, max_age_hours=72, max_attempts=3)
-                )
-
-            if to_verify:
+        if to_verify:
+            with httpx.Client(follow_redirects=True) as ai_client:
                 verified = verify_deals_batch_with_gemini(
-                    client,
+                    ai_client,
                     profile,
                     to_verify,
                     gemini_keys,
@@ -2151,51 +2267,51 @@ def run_sweep(
                     max_workers=3,
                     debug=args.debug,
                 )
-                verified_keys = {item.canonical_key for item in verified}
-                for item in to_verify:
-                    if item.canonical_key in verified_keys:
-                        db.update_ai_result(item, clear_notify=True, inc_attempts=True)
-                    else:
-                        db.bump_ai_attempt(item.canonical_key, clear_notify=False)
+            verified_keys = {item.canonical_key for item in verified}
+            for item in to_verify:
+                if item.canonical_key in verified_keys:
+                    db.update_ai_result(item, clear_notify=True, inc_attempts=True)
+                else:
+                    db.bump_ai_attempt(item.canonical_key, clear_notify=False)
 
-        def ai_passes(item: Listing) -> bool:
-            if item.ai_score is None:
-                return True
-            if item.ai_confirmed is False:
-                return False
-            return item.ai_score >= args.ai_min_score
+    def ai_passes(item: Listing) -> bool:
+        if item.ai_score is None:
+            return True
+        if item.ai_confirmed is False:
+            return False
+        return item.ai_score >= args.ai_min_score
 
-        rejected_ai = [b for b in display_bargains if not ai_passes(b)]
-        display_bargains = [b for b in display_bargains if ai_passes(b)]
-        notify_bargains = [b for b in notify_bargains if ai_passes(b)]
+    rejected_ai = [b for b in display_bargains if not ai_passes(b)]
+    display_bargains = [b for b in display_bargains if ai_passes(b)]
+    notify_bargains = [b for b in notify_bargains if ai_passes(b)]
 
-        def final_rank(item: Listing) -> tuple[int, float]:
-            return (item.ai_score if item.ai_score is not None else 6, rank_fn(item))
+    def final_rank(item: Listing) -> tuple[int, float]:
+        return (item.ai_score if item.ai_score is not None else 6, rank_fn(item))
 
-        display_bargains.sort(key=final_rank, reverse=True)
-        notify_bargains.sort(key=final_rank, reverse=True)
+    display_bargains.sort(key=final_rank, reverse=True)
+    notify_bargains.sort(key=final_rank, reverse=True)
 
-        report = render_markdown(
-            profile,
-            statuses,
-            display_bargains,
-            rejected_ai,
-            near_misses,
-            make_offers,
-            show_all=args.include_seen,
-            ai_queued_count=ai_queued_count,
-        )
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(report, encoding="utf-8")
-        print(report)
+    report = render_markdown(
+        profile,
+        statuses,
+        display_bargains,
+        rejected_ai,
+        near_misses,
+        make_offers,
+        show_all=args.include_seen,
+        ai_queued_count=ai_queued_count,
+    )
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(report, encoding="utf-8")
+    print(report)
 
-        # In --ai-bg mode the detached worker sends ntfy right after the priority batch finishes
-        if not use_bg_ai and not args.no_notify and notify_bargains:
-            send_notifications(client, profile, secrets, notify_bargains)
+    if not use_bg_ai and not args.no_notify and notify_bargains:
+        with httpx.Client(follow_redirects=True) as notify_client:
+            send_notifications(notify_client, profile, secrets, notify_bargains)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Modular Pan-European Deal Hunter (EU Only + Batched Gemini Verify)")
+    parser = argparse.ArgumentParser(description="Modular Pan-European Deal Hunter (Parallel + Rate-Limit Safe + Gemini)")
     parser.add_argument(
         "profile",
         nargs="?",

@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import fcntl
 import hashlib
+import json
 import os
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -11,6 +15,14 @@ from typing import Any, Callable
 
 XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+XDG_STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+STATE_DIR = XDG_STATE / "deal-hunter"
+RATE_LIMITS_FILE = STATE_DIR / "rate_limits.json"
+RATE_LIMITS_LOCK = STATE_DIR / "rate_limits.lock"
+_RL_THREAD_LOCK = threading.Lock()
+
+DEFAULT_BACKOFF_STEPS = (900, 1800, 3600, 7200)  # 15m, 30m, 60m, 120m
+GEMINI_BACKOFF_STEPS = (60, 180, 300, 600)       # 1m, 3m, 5m, 10m
 
 FREE_PLATFORMS = ["kleinanzeigen", "willhaben", "marktplaats", "2dehands", "vinted"]
 ALL_PLATFORMS = [
@@ -48,6 +60,103 @@ NON_EU_NAME_RE = re.compile(
 )
 
 NON_EUR_CURRENCY_RE = re.compile(r"(£|\bGBP\b|\bCHF\b|\bUSD\b|\bJPY\b|¥|\bCAD\b|\bAUD\b)", re.IGNORECASE)
+
+
+class RateLimitError(RuntimeError):
+    def __init__(self, reason: str, retry_after: int | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.retry_after = retry_after
+
+
+def parse_retry_after(resp: Any, min_s: int = 60, max_s: int = 7200) -> int | None:
+    try:
+        raw = str((resp.headers or {}).get("Retry-After") or "").strip()
+    except Exception:
+        return None
+    if not raw or not raw.isdigit():
+        return None
+    return max(min_s, min(max_s, int(raw)))
+
+
+def read_rate_limits() -> dict[str, dict[str, Any]]:
+    if not RATE_LIMITS_FILE.is_file():
+        return {}
+    try:
+        data = json.loads(RATE_LIMITS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def get_cooldown_remaining(key: str) -> float:
+    entry = read_rate_limits().get(key)
+    if not isinstance(entry, dict):
+        return 0.0
+    try:
+        until = float(entry.get("until") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, until - time.time())
+
+
+def _mutate_rate_limits(mutator: Callable[[dict[str, dict[str, Any]]], bool]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with _RL_THREAD_LOCK:
+        with RATE_LIMITS_LOCK.open("w", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                data = read_rate_limits()
+                if not mutator(data):
+                    return
+                tmp = RATE_LIMITS_FILE.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+                os.replace(tmp, RATE_LIMITS_FILE)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def record_rate_limit(
+    key: str,
+    reason: str,
+    *,
+    retry_after: int | None = None,
+    backoff_steps: tuple[int, ...] = DEFAULT_BACKOFF_STEPS,
+) -> int:
+    applied_wait = 0
+
+    def _update(data: dict[str, dict[str, Any]]) -> bool:
+        nonlocal applied_wait
+        now = time.time()
+        prev = data.get(key) if isinstance(data.get(key), dict) else {}
+        prev_streak = int(prev.get("streak") or 0)
+        # Don't inflate streak repeatedly for the same already-active cooldown window
+        if float(prev.get("until") or 0.0) > now + 30:
+            applied_wait = int(float(prev["until"]) - now)
+            return False
+        streak = prev_streak + 1
+        base_wait = backoff_steps[min(streak - 1, len(backoff_steps) - 1)]
+        wait_s = max(base_wait, retry_after) if retry_after is not None else base_wait
+        applied_wait = int(wait_s)
+        data[key] = {
+            "until": round(now + wait_s, 1),
+            "streak": streak,
+            "reason": str(reason)[:120],
+        }
+        return True
+
+    _mutate_rate_limits(_update)
+    return applied_wait
+
+
+def clear_rate_limit(key: str) -> None:
+    def _clear(data: dict[str, dict[str, Any]]) -> bool:
+        if key not in data:
+            return False
+        del data[key]
+        return True
+
+    _mutate_rate_limits(_clear)
 
 
 @dataclass
@@ -97,7 +206,7 @@ class Listing:
 @dataclass
 class PlatformStatus:
     platform: str
-    status: str  # OK | SKIPPED | ERROR
+    status: str  # OK | COOLDOWN | SKIPPED | ERROR
     raw_hits: int = 0
     bargains: int = 0
     new_bargains: int = 0

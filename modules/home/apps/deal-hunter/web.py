@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,6 +16,8 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
+
+from common import read_rate_limits  # noqa: E402
 
 XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
@@ -117,6 +120,21 @@ def battery_info() -> str:
         return f"S5 Battery: {cap}% ({st})"
     except OSError:
         return ""
+
+
+def active_cooldowns() -> dict[str, int]:
+    now = time.time()
+    out: dict[str, int] = {}
+    for key, info in read_rate_limits().items():
+        if not isinstance(info, dict):
+            continue
+        try:
+            rem = float(info.get("until") or 0.0) - now
+        except (TypeError, ValueError):
+            continue
+        if rem > 0:
+            out[key] = max(1, int(round(rem / 60.0)))
+    return out
 
 
 def rel_time(iso_str: str) -> str:
@@ -267,11 +285,11 @@ pre{background:#131418;border:1px solid #27282f;padding:12px;overflow:auto;white
 
 def render_ai_badge(score: int | None, verdict: str = "", ai_enabled: bool = False) -> str:
     if verdict == "DISMISSED":
-        return "<span class='ai ai-low'>✕</span>"
+        return "<span class='ai ai-low'>hidden</span>"
     if score is None:
-        return "<span class='ai ai-wait'>⏳ AI</span>" if ai_enabled else "<span class=meta>—</span>"
+        return "<span class='ai ai-wait'>queued</span>" if ai_enabled else "<span class=meta>-</span>"
     cls = "ai-hi" if score >= 8 else ("ai-mid" if score >= 6 else "ai-low")
-    return f"<span class='ai {cls}'>★ {score}/10</span>"
+    return f"<span class='ai {cls}'>{score}/10</span>"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -325,6 +343,7 @@ class Handler(BaseHTTPRequestHandler):
 
         cur_back = link()
         ai_enabled = has_gemini_key()
+        cooldowns = active_cooldowns()
 
         rows: list[dict] = []
         counts: dict[str, int] = {}
@@ -336,28 +355,48 @@ class Handler(BaseHTTPRequestHandler):
         bat = battery_info()
         queued = counts.get("queued", 0)
         if ai_enabled:
-            ai_note = f"Gemini: ON ({queued} queued)" if queued > 0 else "Gemini: ON"
+            if "gemini" in cooldowns:
+                ai_note = f"Gemini: cooldown {cooldowns['gemini']}m"
+            elif queued > 0:
+                ai_note = f"Gemini: ON ({queued} queued)"
+            else:
+                ai_note = "Gemini: ON"
         else:
             ai_note = "Gemini: no key"
+
+        plat_cd = [f"{k} {v}m" for k, v in sorted(cooldowns.items()) if k != "gemini"]
+        cd_note = f"Paused: {', '.join(plat_cd)}" if plat_cd else ""
+
+        now_ts = time.time()
+        freshest_mtime = 0.0
+        for db_p in dbs.values():
+            r_p = db_p.parent / "latest-report.md"
+            if r_p.is_file():
+                freshest_mtime = max(freshest_mtime, r_p.stat().st_mtime)
+
         rep_note = ""
         if prof in dbs:
             rep = dbs[prof].parent / "latest-report.md"
             if rep.is_file():
-                ago = max(0, int((datetime.now().timestamp() - rep.stat().st_mtime) // 60))
-                rep_note = f"Last sweep: {ago}m ago"
+                tab_ago = max(0, int((now_ts - rep.stat().st_mtime) // 60))
+                if freshest_mtime > 0:
+                    s5_ago = max(0, int((now_ts - freshest_mtime) // 60))
+                    rep_note = f"Last sweep: {tab_ago}m ago" if tab_ago == s5_ago else f"Last sweep: {tab_ago}m ago (S5: {s5_ago}m ago)"
+                else:
+                    rep_note = f"Last sweep: {tab_ago}m ago"
 
         prof_tabs = "".join(
             f"<a class='pill{' on' if name == prof else ''}{'' if db_p.is_file() else ' pending'}' href='{link(p=name, plat='', q='')}'>{html.escape(name)}</a>"
             for name, db_p in dbs.items()
         )
-        info_bits = " · ".join(x for x in (rep_note, ai_note, bat) if x)
+        info_bits = " · ".join(x for x in (rep_note, ai_note, cd_note, bat) if x)
         body.append(f"<div class=top><div class=tabs><b>Deal Hunter</b>{prof_tabs}</div><div class=meta>{html.escape(info_bits)}</div></div>")
 
         if prof not in dbs:
             body.append("<p class=meta>No deal-hunter profiles found yet.</p>")
         elif not dbs[prof].is_file():
             body.append(
-                f"<p class=meta>Profile <b>{html.escape(prof)}</b> is configured and queued — waiting for its first sweep on the S5 (runs automatically on the next 5-minute tick).</p>"
+                f"<p class=meta>Profile <b>{html.escape(prof)}</b> is configured and queued — waiting for its first sweep on the S5.</p>"
             )
         else:
             win_defs = [
