@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Step-2 webpage inspection and 1-10 deal confirmation via Gemini API (zero extra deps)."""
+"""Step-2 webpage inspection and batched 1-10 deal confirmation via Gemini API (zero extra deps)."""
 from __future__ import annotations
 
 import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -103,36 +104,33 @@ def load_gemini_keys() -> list[str]:
     return keys
 
 
-def _extract_json_object(raw: str) -> dict[str, Any]:
+def _extract_json_payload(raw: str) -> Any:
     text = raw.strip()
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
     try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
+        return json.loads(text)
     except Exception:
         pass
     decoder = json.JSONDecoder()
     for idx, ch in enumerate(text):
-        if ch == "{":
+        if ch in "{[":
             try:
                 obj, _ = decoder.raw_decode(text[idx:])
-                if isinstance(obj, dict):
-                    return obj
+                return obj
             except json.JSONDecodeError:
                 continue
-    raise ValueError("Gemini response did not contain a valid JSON object")
+    raise ValueError("Gemini response did not contain valid JSON")
 
 
-def _compact_ws(text: str, limit: int = 3200) -> str:
+def _compact_ws(text: str, limit: int = 1600) -> str:
     cleaned = re.sub(r"[ \t]+", " ", text)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()[:limit]
 
 
-def fetch_listing_page(client: httpx.Client, item: Listing) -> tuple[str, str]:
+def fetch_listing_page(client: httpx.Client, item: Listing, char_limit: int = 1600) -> tuple[str, str]:
     """Fetch listing webpage and return (status, extracted_text).
 
     status is one of: 'ok', 'gone', 'blocked', 'error'.
@@ -146,7 +144,7 @@ def fetch_listing_page(client: httpx.Client, item: Listing) -> tuple[str, str]:
         "Accept-Language": "de-DE,de;q=0.9,en;q=0.8,nl;q=0.7",
     }
     try:
-        resp = client.get(item.url, headers=headers, timeout=16.0, follow_redirects=True)
+        resp = client.get(item.url, headers=headers, timeout=15.0, follow_redirects=True)
     except Exception as exc:
         return "error", f"Fetch error: {type(exc).__name__}"
 
@@ -173,7 +171,6 @@ def fetch_listing_page(client: httpx.Client, item: Listing) -> tuple[str, str]:
             ("#viewad-price", "Price"),
             (".boxedarticle--details--shipping", "Shipping"),
             ("#viewad-locality", "Location"),
-            ("#viewad-extra-info", "Posted"),
             ("#viewad-details", "Details"),
             ("#viewad-description-text", "Description"),
             ("#viewad-contact", "Seller"),
@@ -236,7 +233,7 @@ def fetch_listing_page(client: httpx.Client, item: Listing) -> tuple[str, str]:
         if body_text:
             parts.append(body_text)
 
-    extracted = _compact_ws("\n".join(parts), limit=3200)
+    extracted = _compact_ws("\n".join(parts), limit=char_limit)
     return ("ok", extracted) if extracted else ("blocked", "Empty page text")
 
 
@@ -246,8 +243,9 @@ def _call_gemini_json(
     models: list[str],
     system_instruction: str,
     prompt: str,
+    timeout: float = 55.0,
     debug: bool = False,
-) -> tuple[dict[str, Any] | None, str, str]:
+) -> tuple[Any | None, str, str]:
     body = {
         "systemInstruction": {"parts": [{"text": system_instruction}]},
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -269,7 +267,7 @@ def _call_gemini_json(
                         "x-goog-api-key": api_key,
                     },
                     json=body,
-                    timeout=35.0,
+                    timeout=timeout,
                 )
                 if resp.status_code == 200:
                     payload = resp.json()
@@ -279,7 +277,7 @@ def _call_gemini_json(
                         continue
                     parts = (cands[0].get("content") or {}).get("parts") or []
                     raw_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
-                    return _extract_json_object(raw_text), model, ""
+                    return _extract_json_payload(raw_text), model, ""
                 if resp.status_code == 404:
                     last_err = f"{model}: 404 not found"
                     break
@@ -295,98 +293,18 @@ def _call_gemini_json(
     return None, "", last_err
 
 
-def verify_deal_with_gemini(
-    client: httpx.Client,
-    profile: HuntProfile,
-    item: Listing,
-    keys: list[str],
-    models: list[str] | None = None,
-    debug: bool = False,
-) -> bool:
-    """Fetch listing page, ask Gemini to confirm & rate 1-10, and populate item.ai_* fields.
-
-    Returns True if an AI verdict was obtained, False if skipped/failed.
-    """
-    if not keys:
-        return False
-
-    page_status, page_text = fetch_listing_page(client, item)
-    if page_status == "gone":
-        item.ai_score = 1
-        item.ai_confirmed = False
-        item.ai_verdict = "GONE"
-        item.ai_reason = f"Listing already removed/unavailable ({page_text})."
-        item.ai_model = "http-check"
-        item.ai_page_checked = True
-        return True
-
-    model_list = list(models or DEFAULT_GEMINI_MODELS)
-    override = os.environ.get("DEAL_HUNTER_GEMINI_MODEL", "").strip()
-    if override and override not in model_list:
-        model_list.insert(0, override)
-
-    system_inst = (
-        "You are a ruthless EU secondhand hardware & electronics deal verifier for a Germany-based buyer/flipper. "
-        "Inspect the listing metadata and scraped webpage text to confirm whether it is a genuine, currently available "
-        "bargain matching the hunt profile (NOT a knockoff, accessory/box only, reserved/sold listing, bait per-piece menu, "
-        "wanted ad, missing critical parts, or unrepairable wreck). Return strict JSON only."
-    )
-
-    page_section = (
-        f"WEBPAGE FETCH STATUS: {page_status}\n"
-        f"WEBPAGE EXTRACTED TEXT:\n{page_text or '(unavailable — judge from metadata only and note uncertainty)'}"
-    )
-
-    prompt = f"""HUNT PROFILE: {profile.name} — {profile.title}
-PROFILE DESCRIPTION: {profile.description}
-PROFILE RULES & FLIP ECONOMICS:
-{profile.ai_context or "Confirm authenticity, availability, condition, and total landed EUR value vs threshold."}
-
-LISTING CANDIDATE:
-- Platform: {item.platform} ({item.location or item.country})
-- Matched Category: {item.matched_category}
-- Title: {item.title}
-- Price: €{item.price_eur if item.price_eur is not None else 'N/A'} | Shipping: {'~' if item.shipping_estimated else ''}€{item.shipping_eur if item.shipping_eur is not None else 0:.2f} | Total: €{item.total_eur:.2f} (Threshold: €{item.threshold_eur:.0f})
-- Raw Price Text: {item.raw_price}
-- Initial Snippet: {item.description[:500]}
-- Classifier Notes: {', '.join(item.notes) or 'none'}
-- URL: {item.url}
-
-{page_section}
-
-Rate this deal from 1 to 10:
-- 9-10: Instant steal / huge flip margin, clearly genuine & available, easy/known fix or working steal.
-- 7-8: Strong confirmed deal worth buying.
-- 5-6: Borderline / minor ambiguity or modest margin (worth a quick manual look).
-- 1-4: False positive, already reserved/sold, knockoff/third-party, accessory/box only, bait multi-item price, water/board-fried, or overpriced.
-
-Return ONLY valid JSON:
-{{
-  "confirmed": true,
-  "score": 8,
-  "verdict": "INSTANT_BUY | GOOD_DEAL | MAYBE | SKIP | FALSE_POSITIVE",
-  "reason": "One crisp sentence (max 140 chars) explaining condition, authenticity, and flip/value margin.",
-  "red_flags": ["optional short tags"]
-}}
-"""
-
-    parsed, used_model, err = _call_gemini_json(client, keys, model_list, system_inst, prompt, debug=debug)
-    if not parsed:
-        if debug and err:
-            print(f"[ai_verify] failed for {item.url}: {err}", file=sys.stderr)
-        return False
-
-    raw_score = parsed.get("score")
+def _apply_verdict(item: Listing, entry: dict[str, Any], used_model: str, page_ok: bool) -> None:
+    raw_score = entry.get("score")
     try:
         score = max(1, min(10, int(round(float(raw_score)))))
     except Exception:
         score = 5
 
-    confirmed = bool(parsed.get("confirmed", score >= 6))
-    verdict = str(parsed.get("verdict") or ("GOOD_DEAL" if confirmed else "SKIP")).strip().upper()[:24]
-    reason = re.sub(r"\s+", " ", str(parsed.get("reason") or "")).strip()[:160]
+    confirmed = bool(entry.get("confirmed", score >= 6))
+    verdict = str(entry.get("verdict") or ("GOOD_DEAL" if confirmed else "SKIP")).strip().upper()[:24]
+    reason = re.sub(r"\s+", " ", str(entry.get("reason") or "")).strip()[:160]
 
-    red_flags = parsed.get("red_flags")
+    red_flags = entry.get("red_flags")
     if isinstance(red_flags, list):
         flags = [str(f).strip() for f in red_flags if str(f).strip()][:2]
         if flags and not confirmed:
@@ -399,5 +317,170 @@ Return ONLY valid JSON:
     item.ai_verdict = verdict
     item.ai_reason = reason
     item.ai_model = used_model
-    item.ai_page_checked = page_status == "ok"
-    return True
+    item.ai_page_checked = page_ok
+
+
+def verify_deals_batch_with_gemini(
+    client: httpx.Client,
+    profile: HuntProfile,
+    items: list[Listing],
+    keys: list[str],
+    models: list[str] | None = None,
+    batch_size: int = 12,
+    debug: bool = False,
+) -> list[Listing]:
+    """Fetch listing pages and verify/rate candidates in batched Gemini calls.
+
+    Returns the subset of items that received an AI (or HTTP-gone) verdict.
+    """
+    if not keys or not items:
+        return []
+
+    model_list = list(models or DEFAULT_GEMINI_MODELS)
+    override = os.environ.get("DEAL_HUNTER_GEMINI_MODEL", "").strip()
+    if override and override not in model_list:
+        model_list.insert(0, override)
+
+    system_inst = (
+        "You are a ruthless EU secondhand hardware & electronics deal verifier for a Germany-based buyer/flipper. "
+        "You will be given a batch of candidate listings with their scraped webpage text. "
+        "Evaluate EVERY listing independently to confirm whether it is a genuine, currently available bargain matching "
+        "the hunt profile (NOT a knockoff, repair service, accessory/box only, reserved/sold listing, pickup-only ad, "
+        "bait per-piece menu, wanted ad, missing critical parts, or unrepairable wreck). Return strict JSON only."
+    )
+
+    updated: list[Listing] = []
+    chunk_size = max(1, batch_size)
+
+    for start in range(0, len(items), chunk_size):
+        chunk = items[start:start + chunk_size]
+        live_entries: list[tuple[int, Listing, str, str]] = []
+
+        for idx, item in enumerate(chunk):
+            page_status, page_text = fetch_listing_page(client, item, char_limit=1450)
+            if page_status == "gone":
+                item.ai_score = 1
+                item.ai_confirmed = False
+                item.ai_verdict = "GONE"
+                item.ai_reason = f"Listing already removed/unavailable ({page_text})."
+                item.ai_model = "http-check"
+                item.ai_page_checked = True
+                updated.append(item)
+            else:
+                live_entries.append((idx, item, page_status, page_text))
+            if idx + 1 < len(chunk):
+                time.sleep(0.25)
+
+        if not live_entries:
+            continue
+
+        batch_payload: list[dict[str, Any]] = []
+        for idx, item, page_status, page_text in live_entries:
+            entry_obj: dict[str, Any] = {
+                "idx": idx,
+                "platform": item.platform,
+                "location": item.location or item.country,
+                "matched_category": item.matched_category,
+                "title": item.title,
+                "price_eur": item.price_eur,
+                "shipping_eur": item.shipping_eur,
+                "shipping_estimated": item.shipping_estimated,
+                "total_eur": item.total_eur,
+                "raw_price": item.raw_price,
+                "snippet": item.description[:320],
+                "notes": item.notes[:4],
+                "url": item.url,
+                "page_status": page_status,
+                "page_text": page_text or "(webpage unavailable — judge from metadata only)",
+            }
+            if item.threshold_eur > 0:
+                entry_obj["threshold_eur"] = item.threshold_eur
+            batch_payload.append(entry_obj)
+
+        prompt = f"""HUNT PROFILE: {profile.name} — {profile.title}
+PROFILE DESCRIPTION: {profile.description}
+PROFILE RULES & FLIP ECONOMICS:
+{profile.ai_context or "Confirm authenticity, availability, condition, and total landed EUR value vs threshold."}
+
+RATING RUBRIC (1-10):
+- 9-10: Instant steal / huge flip margin, clearly genuine & available, easy/known fix or working steal.
+- 7-8: Strong confirmed deal worth buying.
+- 5-6: Borderline / minor ambiguity or modest margin (worth a quick manual look).
+- 1-4: False positive, repair/mod service, already reserved/sold, knockoff/third-party, accessory/box only, pickup-only with no shipping, bait multi-item price, water/board-fried, or overpriced.
+
+CANDIDATE LISTINGS ({len(batch_payload)} items):
+{json.dumps(batch_payload, ensure_ascii=False)}
+
+Return ONLY valid JSON with one entry for EVERY `idx` in the input:
+{{
+  "results": [
+    {{
+      "idx": 0,
+      "confirmed": true,
+      "score": 8,
+      "verdict": "INSTANT_BUY | GOOD_DEAL | MAYBE | SKIP | FALSE_POSITIVE",
+      "reason": "One crisp sentence (max 140 chars) explaining condition, authenticity, and flip/value margin.",
+      "red_flags": ["optional short tags"]
+    }}
+  ]
+}}
+"""
+
+        parsed, used_model, err = _call_gemini_json(
+            client,
+            keys,
+            model_list,
+            system_inst,
+            prompt,
+            timeout=55.0,
+            debug=debug,
+        )
+        if parsed is None:
+            if debug and err:
+                print(f"[ai_verify] batch ({len(live_entries)} items) failed: {err}", file=sys.stderr)
+            continue
+
+        raw_results = parsed if isinstance(parsed, list) else parsed.get("results") if isinstance(parsed, dict) else []
+        if not isinstance(raw_results, list):
+            continue
+
+        by_idx: dict[int, dict[str, Any]] = {}
+        for row in raw_results:
+            if not isinstance(row, dict):
+                continue
+            try:
+                r_idx = int(row.get("idx"))
+            except Exception:
+                continue
+            by_idx[r_idx] = row
+
+        for idx, item, page_status, _ in live_entries:
+            verdict_row = by_idx.get(idx)
+            if verdict_row is None:
+                continue
+            _apply_verdict(item, verdict_row, used_model, page_status == "ok")
+            updated.append(item)
+
+    return updated
+
+
+def verify_deal_with_gemini(
+    client: httpx.Client,
+    profile: HuntProfile,
+    item: Listing,
+    keys: list[str],
+    models: list[str] | None = None,
+    debug: bool = False,
+) -> bool:
+    """Single-listing convenience wrapper around verify_deals_batch_with_gemini."""
+    return bool(
+        verify_deals_batch_with_gemini(
+            client,
+            profile,
+            [item],
+            keys,
+            models=models,
+            batch_size=1,
+            debug=debug,
+        )
+    )

@@ -46,6 +46,16 @@ RESERVED_OR_SOLD_RE = re.compile(
     re.IGNORECASE,
 )
 
+PICKUP_ONLY_RE = re.compile(
+    r"(^\s*nur\s+abholung\b|\bkein\s+versand\b|\balleen\s+ophalen\b|\bonly\s+pickup\b)",
+    re.IGNORECASE,
+)
+
+REPAIR_SERVICE_RE = re.compile(
+    r"\b(reparatur\w*|reparatie\w*|r[ée]paration\w*|riparazion\w*|umbau\w*|ich\s+repariere|wir\s+reparieren)\b",
+    re.IGNORECASE,
+)
+
 BAIT_MENU_RE = re.compile(
     r"("
     r"\bab\s+\d+\s*€|\bje\s+\d+\s*€|\bjeweils\s+\d+\s*€|"
@@ -72,8 +82,11 @@ COMPAT_CLAUSE_RE = re.compile(
 )
 
 INCLUDED_EXTRA_RE = re.compile(
+    r"("
     r"\b(?:mit|inkl\.?|with|met|avec|\+)\s+(?:original\w*\s+|neu\w*\s+|ersatz\w*\s+)?"
-    r"(?:ovp|karton|kabel|ladekabel|dongle|empf[äa]nger|receiver|skates|gleitf[üu][ßs]e|grip\s*tape|tasche|case|ladestation|dock)\b",
+    r"(?:ovp|karton|kabel|ladekabel|dongle|empf[äa]nger|receiver|skates|gleitf[üu][ßs]e|grip\s*tape|tasche|case|ladestation|dock)\b|"
+    r"\b(?:akku|aku|batterie|battery)\s+(?:defekt\w*|tot|schwach|kaputt)\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -84,10 +97,10 @@ ACCESSORY_OR_PART_RE = re.compile(
     r"ladestation|charging\s*dock|powerplay|mauspad|mousepad|\btasche\b|\bcase\b|\betui\b|\bh[üu]lle\b|"
     r"\bdongle\b|empf[äa]nger|\breceiver\b|usb[\s-]*adapter|lightspeed\s*adapter|bolt\s*empf[äa]nger|unifying|hyperpolling|"
     r"ladekabel|paracord|\bkabel\b|\bcable\b|"
-    r"ersatzteil\w*|geh[äa]use|\bshell\b|oberschale|unterschale|baseplate|bodenplatte|"
+    r"ersatzteil\w*|ersatzakku|geh[äa]use|\bshell\b|oberschale|unterschale|baseplate|bodenplatte|"
     r"ersatz[\s-]*(?:mausrad|scrollrad)|^\s*(?:mausrad|scrollrad)\b|"
     r"\bswitch\w*\b|mikroschalter|\bencoder\b|\bplatine\b|\bpcb\b|hot[\s-]*swap|\bakku\b|\bbatterie\b|"
-    r"leerkarton|\bkarton\b|\bovp\b|verpackung|reparatur[\s-]*service"
+    r"leerkarton|\bkarton\b|\bovp\b|verpackung"
     r")",
     re.IGNORECASE,
 )
@@ -131,7 +144,7 @@ SCROLL_DEFECT_RE = re.compile(
 )
 
 OTHER_DEFECT_RE = re.compile(
-    r"\b(defekt\w*|defect\w*|kaputt|kapot|bastler\w*|broken|ungetestet|ongetest|untested|hs|cass[ée]\w*)\b",
+    r"\b(defekt\w*|defect\w*|kaputt|kapot|bastler\w*|broken|difettos\w*|rotto|guasto|ungetestet|ongetest|untested|hs|cass[ée]\w*)\b",
     re.IGNORECASE,
 )
 
@@ -164,6 +177,12 @@ def classify_mouse(item: Listing, *, min_price: float = 5.0) -> tuple[bool, str]
         return False, item.reject_reason
     if RESERVED_OR_SOLD_RE.search(title):
         item.reject_reason = "reserved / sold"
+        return False, item.reject_reason
+    if PICKUP_ONLY_RE.search(title):
+        item.reject_reason = "pickup only"
+        return False, item.reject_reason
+    if REPAIR_SERVICE_RE.search(title):
+        item.reject_reason = "repair / mod service ad"
         return False, item.reject_reason
     if BAIT_MENU_RE.search(blob):
         item.reject_reason = "multi-option bait price"
@@ -344,8 +363,8 @@ PROFILE = HuntProfile(
         "GOOD DEALS: GPX Superlight v1 w/ double-click or jumping scroll ≤€28 total (flips €55–€70), GPX Superlight 2 ≤€52 total, "
         "MX Master 3S w/ bad left click ≤€30 total (2-pin Kailh silent fix, flips €65–€75), MX Master 3 ≤€24 total, "
         "Razer Viper V3 Pro w/ scroll jump ≤€52 total, DeathAdder V3 Pro w/ scroll jump ≤€38 total. "
-        "INSTANT REJECT (confirmed=false, score 1-3): loose skates/grip tape/dongle-only/cable-only/shell-only/box-only, "
-        "headsets or keyboards (G Pro X Headset!), wired DeathAdder V3 or Viper V3 HyperSpeed (non-Pro), "
+        "INSTANT REJECT (confirmed=false, score 1-3): repair services, loose skates/grip tape/dongle-only/cable-only/shell-only/box-only, "
+        "headsets or keyboards (G Pro X Headset!), wired DeathAdder V3 or Viper V3 HyperSpeed (non-Pro), pickup-only ('Nur Abholung'), "
         "gaming mice missing their proprietary Lightspeed/HyperSpeed USB dongle (MX Master missing Bolt is OK since Bluetooth works), "
         "water damage, stripped PCBs, or listings already reserved/sold."
     ),

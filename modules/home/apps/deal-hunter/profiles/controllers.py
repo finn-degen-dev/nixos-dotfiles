@@ -44,12 +44,32 @@ RESERVED_OR_SOLD_RE = re.compile(
     re.IGNORECASE,
 )
 
+PICKUP_ONLY_RE = re.compile(
+    r"(^\s*nur\s+abholung\b|\bkein\s+versand\b|\balleen\s+ophalen\b|\bonly\s+pickup\b)",
+    re.IGNORECASE,
+)
+
+REPAIR_SERVICE_RE = re.compile(
+    r"("
+    r"\breparatur\w*\b|\breparatie\w*\b|\br[ée]paration\w*\b|\briparazion\w*\b|"
+    r"\bumbau\w*\b|\btauschaktion\b|\bmodding\b|\bservice\b.{0,20}\b(drift|tmr|hall|stick)\b|"
+    r"ich\s+repariere|wir\s+reparieren|startet\s+nicht\s+mehr\?"
+    r")",
+    re.IGNORECASE,
+)
+
+NON_GAMING_APPLIANCE_RE = re.compile(
+    r"\b(aeg|waschtrockner|waschmaschine|trockner|washer|dryer|sp[üu]lmaschine|k[üu]hlschrank)\b",
+    re.IGNORECASE,
+)
+
 BAIT_MENU_RE = re.compile(
     r"("
     r"\bab\s+\d+\s*€|\bje\s+\d+\s*€|\bjeweils\s+\d+\s*€|"
     r"\b(?:pro|je)\s+(?:st[üu]ck|controller|joy[\s-]*con)\b|\bst[üu]ckpreis\b|"
     r"\bpreis\s+(?:pro|je|gilt\s+f[üu]r\s+(?:1|ein\w*))\b|"
-    r"\bper\s+stuk\b|\bprijs\s+per\s+stuk\b|\bpar\s+pi[èe]ce\b"
+    r"\bper\s+stuk\b|\bprijs\s+per\s+stuk\b|\bpar\s+pi[èe]ce\b|"
+    r"\b\d+\s*[x×]\s*(?:ps[45]|dualsense|dualshock|controller)\b.*\(\s*\d+\s*€\s*\)"
     r")",
     re.IGNORECASE,
 )
@@ -57,8 +77,9 @@ BAIT_MENU_RE = re.compile(
 THIRD_PARTY_RE = re.compile(
     r"\b("
     r"nachbau|kein\s+original|nicht\s+original|third[\s-]*party|drittanbieter|replica|clone|fake|"
-    r"hori|powera|power\s*a|pdp|nacon|bigben|snakebyte|trust|gioteck|speedlink|8bitdo|"
-    r"nyxi|binbok|mobapad|gulikit|gamesir|easysmx|ipega|qrd|dobe|split\s*pad|nitro\s*deck|"
+    r"hori|powera|power\s*a|pdp|nacon|bigben|snakebyte|trust|gioteck|speedlink|8bitdo|battletron|"
+    r"nedis|sparkfox|subsonic|konix|nyxi|binbok|mobapad|gulikit|gamesir|easysmx|ipega|qrd|dobe|"
+    r"split\s*pad|nitro\s*deck|"
     r"wired|kabelgebunden|mit\s+kabel|mini\s+controller|kinder[\s-]*controller|"
     r"kompatibel\s+mit|compatible\s+(?:with|avec|met)|passend\s+f[üu]r"
     r")\b",
@@ -71,24 +92,26 @@ COMPAT_CLAUSE_RE = re.compile(
 )
 
 INCLUDED_EXTRA_RE = re.compile(
+    r"("
     r"\b(?:mit|inkl\.?|with|met|avec|\+)\s+(?:original\w*\s+)?"
-    r"(?:ovp|karton|kabel|ladekabel|h[üu]lle|silikon\w*|tasche|case|grip|schlaufe\w*|strap\w*|ladestation)\b",
+    r"(?:ovp|karton|kabel|ladekabel|h[üu]lle|silikon\w*|tasche|case|grip|schlaufe\w*|strap\w*|ladestation)\b|"
+    r"\b(?:akku|aku|batterie|battery)\s+(?:defekt\w*|tot|schwach|kaputt|h[äa]lt\s+nicht)\b"
+    r")",
     re.IGNORECASE,
 )
 
 ACCESSORY_OR_PART_RE = re.compile(
     r"("
     r"ladestation|charging\s*(?:dock|station|grip)|ladegriff|komfortgriff|\bgrip\b|comfort\s*grip|"
-    r"lenkrad|steering\s*wheel|halterung|wandhalterung|st[äa]nder|\bstand\b|"
+    r"lenkrad|steering\s*wheel|halterung|wandhalterung|st[äa]nder|\bstand\b|supporto|porta\s*(?:joystick|controller)|holder|houder|"
     r"handgelenkschlaufe\w*|handschlaufe\w*|schlaufe\w*|\bstraps?\b|wrist\s*strap|"
     r"silikon\w*|schutzh[üu]lle|\bh[üu]lle\b|\btasche\b|\bcase\b|\betui\b|\bcover\b|\bskin\b|aufkleber|sticker|"
     r"thumb\s*grip|stick[\s-]*kappen|\bkappen\b|\bcaps\b|aufs[äa]tze|paddles?|back\s*button|"
-    r"ersatzteil\w*|geh[äa]use|\bshell\b|faceplate|tasten[\s-]*set|buttons?\s+set|"
+    r"ersatzteil\w*|ersatzakku|geh[äa]use|\bshell\b|faceplate|tasten[\s-]*set|buttons?\s+set|"
     r"\bplatine\b|\bmainboard\b|\bmotherboard\b|flexkabel|leitfolie|conductive|"
     r"\bakku\b|\bbatterie\b|\bbattery\b|stick[\s-]*modul|analog[\s-]*stick|potentiometer|"
     r"\bhall[\s-]*effect\s*(?:modul|stick|kit|sensor)|\btmr\s*(?:modul|stick|kit|sensor)|"
-    r"schrauben|screws?|rails?|schiene|leerkarton|\bkarton\b|\bovp\b|verpackung|"
-    r"reparatur[\s-]*service|umbau[\s-]*service|ich\s+repariere|wir\s+reparieren"
+    r"schrauben|screws?|rails?|schiene|leerkarton|\bkarton\b|\bovp\b|verpackung"
     r")",
     re.IGNORECASE,
 )
@@ -117,9 +140,9 @@ DRIFT_RE = re.compile(
 EASY_FIX_RE = re.compile(
     r"("
     r"\bdefekt\w*\b|\bdefect\w*\b|\bkaputt\b|\bkapot\b|\bbastler\w*\b|\bbroken\b|"
-    r"\bhs\b|hors\s+service|cass[ée]\w*|non\s+funzionant\w*|guasto|"
-    r"klemmt|h[äa]ngt|reagiert\s+nicht|knopf|taste|trigger|l[123]|r[123]|bumper|"
-    r"l[äa]dt\s+nicht|akku\s+schwach|usb[\s-]*c|ungetestet|untested|ongetest"
+    r"\bhs\b|hors\s+service|cass[ée]\w*|non\s+funzionant\w*|non\s+funziona|difettos\w*|rotto|guasto|"
+    r"klemmt|h[äa]ngt|reagiert\s+nicht|wackelkontakt|knopf|taste|trigger|l[123]|r[123]|bumper|"
+    r"l[äa]dt\s+nicht|akku\s+schwach|aku\s+defekt|usb[\s-]*c|ungetestet|untested|ongetest"
     r")",
     re.IGNORECASE,
 )
@@ -165,6 +188,15 @@ def classify_controller(item: Listing, *, min_price: float = 4.0) -> tuple[bool,
     if RESERVED_OR_SOLD_RE.search(title):
         item.reject_reason = "reserved / sold"
         return False, item.reject_reason
+    if PICKUP_ONLY_RE.search(title):
+        item.reject_reason = "pickup only"
+        return False, item.reject_reason
+    if REPAIR_SERVICE_RE.search(title):
+        item.reject_reason = "repair / mod service ad"
+        return False, item.reject_reason
+    if NON_GAMING_APPLIANCE_RE.search(blob):
+        item.reject_reason = "non-gaming appliance (AEG DualSense etc.)"
+        return False, item.reject_reason
     if BAIT_MENU_RE.search(blob):
         item.reject_reason = "multi-option bait price"
         return False, item.reject_reason
@@ -178,7 +210,7 @@ def classify_controller(item: Listing, *, min_price: float = 4.0) -> tuple[bool,
     subject = COMPAT_CLAUSE_RE.sub("", title).strip() or title
     cleaned_subject = INCLUDED_EXTRA_RE.sub(" ", subject)
     if ACCESSORY_OR_PART_RE.search(cleaned_subject):
-        item.reject_reason = "accessory / grip / strap / spare part / repair service"
+        item.reject_reason = "accessory / stand / grip / strap / spare part"
         return False, item.reject_reason
 
     if item.price_eur is None or item.price_eur < min_price:
@@ -323,8 +355,9 @@ PROFILE = HuntProfile(
         "GOOD DEALS: Genuine Sony DualSense w/ stick drift or trigger/button issue ≤€25 total (resale €50–€65 after TMR), "
         "genuine DualShock 4 v2 ≤€16 total (resale €35–€45), genuine Switch Pro ≤€24 total (resale €45–€55), "
         "genuine Joy-Con pair w/ drift ≤€28 total (resale €48–€58), single Joy-Con ≤€15. "
-        "INSTANT REJECT (confirmed=false, score 1-3): third-party/fake/Nachbau controllers, silicone covers/grips/straps/docks/"
-        "empty boxes/spare parts/repair services, water damage, smashed shell, dead motherboard/no power with burn damage, "
-        "per-piece bait prices ('ab 15€'), or listings already reserved/sold."
+        "INSTANT REJECT (confirmed=false, score 1-3): repair/modding services (Reparatur/reparatie/Umbau/Tauschaktion), "
+        "third-party/fake/Nachbau/Battletron controllers, silicone covers/stands/grips/straps/docks/batteries/empty boxes/"
+        "spare parts, non-gaming appliances (AEG DualSense washer!), pickup-only ('Nur Abholung'), water damage, smashed shell, "
+        "dead motherboard/no power with burn damage, per-piece bait prices ('ab 15€'), or listings already reserved/sold."
     ),
 )

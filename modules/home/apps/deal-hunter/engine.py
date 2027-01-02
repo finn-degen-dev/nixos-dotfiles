@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Modular Pan-European Deal Hunter Engine (EU customs union only + optional Gemini webpage check)."""
+"""Modular Pan-European Deal Hunter Engine (EU customs union only + batched Gemini webpage check)."""
 from __future__ import annotations
 
 import argparse
@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus, urljoin
@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ai_verify import (  # noqa: E402
     DEFAULT_GEMINI_MODELS,
     load_gemini_keys,
-    verify_deal_with_gemini,
+    verify_deals_batch_with_gemini,
 )
 from common import (  # noqa: E402
     HuntProfile,
@@ -244,6 +244,48 @@ class SeenDB:
 
         should_alert = is_bargain and (not prev_was_bargain or drop >= self.min_drop_eur)
         return (should_alert, drop)
+
+    def get_unverified_bargains(
+        self,
+        limit: int,
+        exclude_keys: set[str],
+        max_age_hours: int = 72,
+    ) -> list[Listing]:
+        if limit <= 0:
+            return []
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).isoformat()
+        rows = self.conn.execute(
+            """
+            SELECT canonical_key, platform, title, url, last_price_eur, matched_category
+            FROM listings
+            WHERE was_bargain = 1 AND ai_score IS NULL AND first_seen >= ?
+            ORDER BY first_seen DESC
+            LIMIT ?
+            """,
+            (cutoff, limit + len(exclude_keys)),
+        ).fetchall()
+        out: list[Listing] = []
+        for canonical_key, platform, title, url, last_price, matched_cat in rows:
+            if canonical_key in exclude_keys:
+                continue
+            listing_id = canonical_key.split(":", 1)[1] if ":" in canonical_key else canonical_key
+            price_val = float(last_price or 0.0)
+            out.append(
+                Listing(
+                    platform=platform,
+                    listing_id=listing_id,
+                    title=title,
+                    price_eur=price_val,
+                    shipping_eur=0.0,
+                    url=url,
+                    matched_category=matched_cat or "",
+                    total_eur=price_val,
+                    is_new=False,
+                )
+            )
+            if len(out) >= limit:
+                break
+        return out
 
     def update_ai_result(self, item: Listing) -> None:
         self.conn.execute(
@@ -1700,23 +1742,44 @@ def run_sweep(
         notify_bargains.sort(key=rank_fn, reverse=True)
         near_misses.sort(key=lambda x: (x.total_eur / x.threshold_eur) if x.threshold_eur else 99.0)
 
-        # Step 2: Gemini webpage verification & 1-10 deal scoring
+        # Step 2: Batched Gemini webpage verification & 1-10 deal scoring
         gemini_keys = [] if args.no_ai else load_gemini_keys()
-        if gemini_keys and (notify_bargains or (args.ai_all and display_bargains)):
+        if gemini_keys and args.ai_max > 0:
             models = list(DEFAULT_GEMINI_MODELS)
             if args.ai_model:
                 models = [args.ai_model] + [m for m in models if m != args.ai_model]
-            candidates = list(display_bargains) if args.ai_all else list(notify_bargains)
-            verified_count = 0
-            for item in candidates:
-                if verified_count >= args.ai_max:
+
+            primary_pool = list(display_bargains) if args.ai_all else list(notify_bargains)
+            to_verify: list[Listing] = []
+            queued_keys: set[str] = set()
+            for item in primary_pool:
+                if len(to_verify) >= args.ai_max:
                     break
                 if item.ai_score is not None and not item.is_new and not args.ai_all:
                     continue
-                if verify_deal_with_gemini(client, profile, item, gemini_keys, models=models, debug=args.debug):
+                if item.canonical_key in queued_keys:
+                    continue
+                queued_keys.add(item.canonical_key)
+                to_verify.append(item)
+
+            # Use any remaining batch budget to backfill recent unrated bargains in seen.db
+            remaining = args.ai_max - len(to_verify)
+            if remaining > 0:
+                backfill_items = db.get_unverified_bargains(remaining, queued_keys, max_age_hours=72)
+                to_verify.extend(backfill_items)
+
+            if to_verify:
+                verified = verify_deals_batch_with_gemini(
+                    client,
+                    profile,
+                    to_verify,
+                    gemini_keys,
+                    models=models,
+                    batch_size=args.ai_batch_size,
+                    debug=args.debug,
+                )
+                for item in verified:
                     db.update_ai_result(item)
-                    verified_count += 1
-                    time.sleep(0.35)
 
         def ai_passes(item: Listing) -> bool:
             if item.ai_score is None:
@@ -1753,7 +1816,7 @@ def run_sweep(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Modular Pan-European Deal Hunter (EU Only + Gemini Verify)")
+    parser = argparse.ArgumentParser(description="Modular Pan-European Deal Hunter (EU Only + Batched Gemini Verify)")
     parser.add_argument(
         "profile",
         nargs="?",
@@ -1814,8 +1877,14 @@ def main() -> int:
     parser.add_argument(
         "--ai-max",
         type=int,
-        default=8,
-        help="Maximum listings to verify with Gemini per sweep (default: 8)",
+        default=24,
+        help="Maximum listings to verify with Gemini per sweep (default: 24)",
+    )
+    parser.add_argument(
+        "--ai-batch-size",
+        type=int,
+        default=12,
+        help="Number of listings rated together per Gemini API call (default: 12)",
     )
     parser.add_argument(
         "--ai-model",
