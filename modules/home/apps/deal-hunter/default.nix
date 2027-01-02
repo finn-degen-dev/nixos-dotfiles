@@ -177,7 +177,7 @@ in
       Persistent = true;
       RandomizedDelaySec = "1min";
     };
-    Install.WantedBy = [ "timers.target" ];
+    # Moved to Galaxy S5 24/7 runner
   };
 
   systemd.user.services.nikon-deals-full = {
@@ -223,6 +223,6 @@ in
       Persistent = true;
       RandomizedDelaySec = "1min";
     };
-    Install.WantedBy = [ "timers.target" ];
+    # Moved to Galaxy S5 24/7 runner
   };
 }
