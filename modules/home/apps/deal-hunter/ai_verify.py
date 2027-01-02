@@ -2,11 +2,12 @@
 """Step-2 webpage inspection and batched 1-10 deal confirmation via Gemini API (zero extra deps)."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
 import sys
-import time
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -124,13 +125,13 @@ def _extract_json_payload(raw: str) -> Any:
     raise ValueError("Gemini response did not contain valid JSON")
 
 
-def _compact_ws(text: str, limit: int = 1600) -> str:
+def _compact_ws(text: str, limit: int = 1450) -> str:
     cleaned = re.sub(r"[ \t]+", " ", text)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()[:limit]
 
 
-def fetch_listing_page(client: httpx.Client, item: Listing, char_limit: int = 1600) -> tuple[str, str]:
+def fetch_listing_page(client: httpx.Client, item: Listing, char_limit: int = 1450) -> tuple[str, str]:
     """Fetch listing webpage and return (status, extracted_text).
 
     status is one of: 'ok', 'gone', 'blocked', 'error'.
@@ -144,7 +145,7 @@ def fetch_listing_page(client: httpx.Client, item: Listing, char_limit: int = 16
         "Accept-Language": "de-DE,de;q=0.9,en;q=0.8,nl;q=0.7",
     }
     try:
-        resp = client.get(item.url, headers=headers, timeout=15.0, follow_redirects=True)
+        resp = client.get(item.url, headers=headers, timeout=10.0, follow_redirects=True)
     except Exception as exc:
         return "error", f"Fetch error: {type(exc).__name__}"
 
@@ -237,13 +238,49 @@ def fetch_listing_page(client: httpx.Client, item: Listing, char_limit: int = 16
     return ("ok", extracted) if extracted else ("blocked", "Empty page text")
 
 
+def _fetch_pages_parallel(
+    items: list[Listing],
+    max_workers: int = 3,
+    char_limit: int = 1450,
+) -> list[tuple[str, str]]:
+    if len(items) <= 1 or max_workers <= 1:
+        with httpx.Client(follow_redirects=True) as single_client:
+            return [fetch_listing_page(single_client, it, char_limit=char_limit) for it in items]
+
+    tls = threading.local()
+    clients: list[httpx.Client] = []
+    clients_lock = threading.Lock()
+
+    def get_client() -> httpx.Client:
+        c = getattr(tls, "client", None)
+        if c is None:
+            c = httpx.Client(follow_redirects=True)
+            tls.client = c
+            with clients_lock:
+                clients.append(c)
+        return c
+
+    def work(it: Listing) -> tuple[str, str]:
+        return fetch_listing_page(get_client(), it, char_limit=char_limit)
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
+            return list(pool.map(work, items))
+    finally:
+        for c in clients:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+
 def _call_gemini_json(
     client: httpx.Client,
     keys: list[str],
     models: list[str],
     system_instruction: str,
     prompt: str,
-    timeout: float = 55.0,
+    timeout: float = 45.0,
     debug: bool = False,
 ) -> tuple[Any | None, str, str]:
     body = {
@@ -327,9 +364,10 @@ def verify_deals_batch_with_gemini(
     keys: list[str],
     models: list[str] | None = None,
     batch_size: int = 12,
+    max_workers: int = 3,
     debug: bool = False,
 ) -> list[Listing]:
-    """Fetch listing pages and verify/rate candidates in batched Gemini calls.
+    """Fetch listing pages concurrently and verify/rate candidates in batched Gemini calls.
 
     Returns the subset of items that received an AI (or HTTP-gone) verdict.
     """
@@ -354,10 +392,10 @@ def verify_deals_batch_with_gemini(
 
     for start in range(0, len(items), chunk_size):
         chunk = items[start:start + chunk_size]
+        fetched = _fetch_pages_parallel(chunk, max_workers=max_workers, char_limit=1450)
         live_entries: list[tuple[int, Listing, str, str]] = []
 
-        for idx, item in enumerate(chunk):
-            page_status, page_text = fetch_listing_page(client, item, char_limit=1450)
+        for idx, (item, (page_status, page_text)) in enumerate(zip(chunk, fetched)):
             if page_status == "gone":
                 item.ai_score = 1
                 item.ai_confirmed = False
@@ -368,8 +406,6 @@ def verify_deals_batch_with_gemini(
                 updated.append(item)
             else:
                 live_entries.append((idx, item, page_status, page_text))
-            if idx + 1 < len(chunk):
-                time.sleep(0.25)
 
         if not live_entries:
             continue
@@ -432,7 +468,7 @@ Return ONLY valid JSON with one entry for EVERY `idx` in the input:
             model_list,
             system_inst,
             prompt,
-            timeout=55.0,
+            timeout=45.0,
             debug=debug,
         )
         if parsed is None:
@@ -481,6 +517,7 @@ def verify_deal_with_gemini(
             keys,
             models=models,
             batch_size=1,
+            max_workers=1,
             debug=debug,
         )
     )

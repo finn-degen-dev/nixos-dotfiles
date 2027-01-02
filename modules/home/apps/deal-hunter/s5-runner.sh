@@ -51,4 +51,4 @@ printf '%s\n' "$((LOCAL_TICK + 1))" > "$TICK_FILE"
 
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] tick=$LOCAL_TICK profile=$PROFILE"
 
-python3 "$ENGINE" "$PROFILE" --free-only
+python3 "$ENGINE" "$PROFILE" --free-only --ai-bg

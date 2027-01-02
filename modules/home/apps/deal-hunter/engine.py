@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Modular Pan-European Deal Hunter Engine (EU customs union only + batched Gemini webpage check)."""
+"""Modular Pan-European Deal Hunter Engine (EU customs union only + batched/background Gemini verify)."""
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -37,6 +38,9 @@ from common import (  # noqa: E402
 )
 from profiles import discover_profiles, load_profile  # noqa: E402
 
+
+XDG_STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+STATE_DIR = XDG_STATE / "deal-hunter"
 
 HARD_JUNK_REASON_TOKENS = (
     "wanted",
@@ -160,11 +164,59 @@ def load_secrets() -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+def _hydrate_listing_from_row(
+    profile: HuntProfile,
+    canonical_key: str,
+    platform: str,
+    title: str,
+    url: str,
+    last_price: float | None,
+    matched_cat: str | None,
+    is_new: bool,
+) -> Listing:
+    listing_id = canonical_key.split(":", 1)[1] if ":" in canonical_key else canonical_key
+    price_val = float(last_price or 0.0)
+    item = Listing(
+        platform=platform,
+        listing_id=listing_id,
+        title=title,
+        price_eur=price_val,
+        shipping_eur=0.0,
+        url=url,
+        matched_category=matched_cat or "",
+        total_eur=price_val,
+        is_new=is_new,
+    )
+    # Re-populate threshold_eur / discount_pct / notes from the profile without losing stored category
+    probe = Listing(
+        platform=platform,
+        listing_id=listing_id,
+        title=title,
+        price_eur=price_val,
+        shipping_eur=0.0,
+        url=url,
+    )
+    profile.classify(probe)
+    if probe.threshold_eur > 0:
+        item.threshold_eur = probe.threshold_eur
+        item.discount_pct = probe.discount_pct
+        item.is_fixer_pick = probe.is_fixer_pick
+        item.notes = list(probe.notes)
+        if not item.matched_category and probe.matched_category:
+            item.matched_category = probe.matched_category
+    return item
+
+
 class SeenDB:
     def __init__(self, path: Path, min_drop_eur: float = 3.0) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.min_drop_eur = min_drop_eur
-        self.conn = sqlite3.connect(path)
+        self.conn = sqlite3.connect(path, timeout=10.0)
+        try:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA busy_timeout=5000")
+        except sqlite3.Error:
+            pass
         self.conn.execute(
             """
             CREATE TABLE IF NOT EXISTS listings (
@@ -181,7 +233,7 @@ class SeenDB:
             )
             """
         )
-        # Seamlessly migrate existing databases to store Gemini verification verdicts
+        # Seamlessly migrate existing databases to store Gemini verification verdicts & queue flags
         existing_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(listings)").fetchall()}
         for col, col_type in (
             ("ai_score", "INTEGER"),
@@ -189,6 +241,8 @@ class SeenDB:
             ("ai_verdict", "TEXT"),
             ("ai_reason", "TEXT"),
             ("ai_model", "TEXT"),
+            ("ai_notify", "INTEGER DEFAULT 0"),
+            ("ai_attempts", "INTEGER DEFAULT 0"),
         ):
             if col not in existing_cols:
                 self.conn.execute(f"ALTER TABLE listings ADD COLUMN {col} {col_type}")
@@ -219,17 +273,23 @@ class SeenDB:
                 pruned_keys.append((canonical_key,))
         if pruned_keys:
             self.conn.executemany(
-                "UPDATE listings SET was_bargain = 0 WHERE canonical_key = ?",
+                "UPDATE listings SET was_bargain = 0, ai_notify = 0 WHERE canonical_key = ?",
                 pruned_keys,
             )
             self.conn.commit()
         return len(pruned_keys)
 
-    def record_and_check_new(self, item: Listing, is_bargain: bool) -> tuple[bool, float]:
+    def record_and_check_new(
+        self,
+        item: Listing,
+        is_bargain: bool,
+        *,
+        queue_ai_notify: bool = False,
+    ) -> tuple[bool, float]:
         now = datetime.now(timezone.utc).isoformat()
         row = self.conn.execute(
             """
-            SELECT lowest_price_eur, was_bargain, ai_score, ai_confirmed, ai_verdict, ai_reason, ai_model
+            SELECT lowest_price_eur, was_bargain, ai_score, ai_confirmed, ai_verdict, ai_reason, ai_model, ai_notify
             FROM listings WHERE canonical_key = ?
             """,
             (item.canonical_key,),
@@ -241,8 +301,8 @@ class SeenDB:
                 """
                 INSERT INTO listings
                 (canonical_key, platform, title, url, first_seen, last_seen,
-                 last_price_eur, lowest_price_eur, matched_category, was_bargain)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 last_price_eur, lowest_price_eur, matched_category, was_bargain, ai_notify, ai_attempts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                 """,
                 (
                     item.canonical_key,
@@ -255,52 +315,104 @@ class SeenDB:
                     price_now,
                     item.matched_category,
                     1 if is_bargain else 0,
+                    1 if (is_bargain and queue_ai_notify) else 0,
                 ),
             )
             self.conn.commit()
             return (is_bargain, 0.0)
 
-        prev_lowest, prev_was_bargain, ai_score, ai_confirmed, ai_verdict, ai_reason, ai_model = row
+        prev_lowest, prev_was_bargain, ai_score, ai_confirmed, ai_verdict, ai_reason, ai_model, prev_notify = row
         drop = 0.0
         if prev_lowest is not None and price_now > 0 and (prev_lowest - price_now) >= self.min_drop_eur:
             drop = round(prev_lowest - price_now, 2)
         new_lowest = min(prev_lowest, price_now) if prev_lowest is not None and price_now > 0 else price_now
 
-        if ai_score is not None and drop < self.min_drop_eur:
+        is_drop = drop >= self.min_drop_eur
+        if ai_score is not None and not is_drop:
             item.ai_score = int(ai_score)
             item.ai_confirmed = None if ai_confirmed is None else bool(ai_confirmed)
             item.ai_verdict = str(ai_verdict or "")
             item.ai_reason = str(ai_reason or "")
             item.ai_model = str(ai_model or "")
 
-        self.conn.execute(
-            """
-            UPDATE listings
-            SET last_seen = ?, last_price_eur = ?, lowest_price_eur = ?,
-                matched_category = COALESCE(NULLIF(?, ''), matched_category),
-                was_bargain = ?
-            WHERE canonical_key = ?
-            """,
-            (
-                now,
-                price_now,
-                new_lowest,
-                item.matched_category,
-                1 if is_bargain else 0,
-                item.canonical_key,
-            ),
-        )
-        self.conn.commit()
+        already_dismissed = ai_confirmed == 0 and not is_drop
+        should_alert = is_bargain and not already_dismissed and (not prev_was_bargain or is_drop)
 
-        already_dismissed = ai_confirmed == 0 and drop < self.min_drop_eur
-        should_alert = is_bargain and not already_dismissed and (not prev_was_bargain or drop >= self.min_drop_eur)
+        if not is_bargain:
+            new_notify = 0
+        elif should_alert and queue_ai_notify:
+            new_notify = 1
+        else:
+            new_notify = int(prev_notify or 0)
+
+        if is_bargain and is_drop:
+            self.conn.execute(
+                """
+                UPDATE listings
+                SET last_seen = ?, last_price_eur = ?, lowest_price_eur = ?,
+                    matched_category = COALESCE(NULLIF(?, ''), matched_category),
+                    was_bargain = 1,
+                    ai_score = NULL, ai_confirmed = NULL, ai_verdict = NULL,
+                    ai_reason = NULL, ai_model = NULL,
+                    ai_notify = ?, ai_attempts = 0
+                WHERE canonical_key = ?
+                """,
+                (
+                    now,
+                    price_now,
+                    new_lowest,
+                    item.matched_category,
+                    new_notify,
+                    item.canonical_key,
+                ),
+            )
+        else:
+            self.conn.execute(
+                """
+                UPDATE listings
+                SET last_seen = ?, last_price_eur = ?, lowest_price_eur = ?,
+                    matched_category = COALESCE(NULLIF(?, ''), matched_category),
+                    was_bargain = ?, ai_notify = ?
+                WHERE canonical_key = ?
+                """,
+                (
+                    now,
+                    price_now,
+                    new_lowest,
+                    item.matched_category,
+                    1 if is_bargain else 0,
+                    new_notify,
+                    item.canonical_key,
+                ),
+            )
+        self.conn.commit()
         return (should_alert, drop)
+
+    def get_notify_pending_bargains(self, profile: HuntProfile, limit: int) -> list[Listing]:
+        if limit <= 0:
+            return []
+        rows = self.conn.execute(
+            """
+            SELECT canonical_key, platform, title, url, last_price_eur, matched_category
+            FROM listings
+            WHERE was_bargain = 1 AND ai_notify = 1
+            ORDER BY first_seen DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [
+            _hydrate_listing_from_row(profile, ck, plat, title, url, lp, mc, is_new=True)
+            for ck, plat, title, url, lp, mc in rows
+        ]
 
     def get_unverified_bargains(
         self,
+        profile: HuntProfile,
         limit: int,
         exclude_keys: set[str],
         max_age_hours: int = 72,
+        max_attempts: int = 3,
     ) -> list[Listing]:
         if limit <= 0:
             return []
@@ -309,40 +421,32 @@ class SeenDB:
             """
             SELECT canonical_key, platform, title, url, last_price_eur, matched_category
             FROM listings
-            WHERE was_bargain = 1 AND ai_score IS NULL AND first_seen >= ?
+            WHERE was_bargain = 1 AND ai_score IS NULL
+              AND (ai_confirmed IS NULL OR ai_confirmed = 1)
+              AND COALESCE(ai_attempts, 0) < ?
+              AND first_seen >= ?
             ORDER BY first_seen DESC
             LIMIT ?
             """,
-            (cutoff, limit + len(exclude_keys)),
+            (max_attempts, cutoff, limit + len(exclude_keys)),
         ).fetchall()
         out: list[Listing] = []
-        for canonical_key, platform, title, url, last_price, matched_cat in rows:
-            if canonical_key in exclude_keys:
+        for ck, plat, title, url, lp, mc in rows:
+            if ck in exclude_keys:
                 continue
-            listing_id = canonical_key.split(":", 1)[1] if ":" in canonical_key else canonical_key
-            price_val = float(last_price or 0.0)
-            out.append(
-                Listing(
-                    platform=platform,
-                    listing_id=listing_id,
-                    title=title,
-                    price_eur=price_val,
-                    shipping_eur=0.0,
-                    url=url,
-                    matched_category=matched_cat or "",
-                    total_eur=price_val,
-                    is_new=False,
-                )
-            )
+            out.append(_hydrate_listing_from_row(profile, ck, plat, title, url, lp, mc, is_new=False))
             if len(out) >= limit:
                 break
         return out
 
-    def update_ai_result(self, item: Listing) -> None:
+    def update_ai_result(self, item: Listing, *, clear_notify: bool = False, inc_attempts: bool = True) -> None:
+        notify_sql = ", ai_notify = 0" if clear_notify else ""
+        att_sql = ", ai_attempts = COALESCE(ai_attempts, 0) + 1" if inc_attempts else ""
         self.conn.execute(
-            """
+            f"""
             UPDATE listings
             SET ai_score = ?, ai_confirmed = ?, ai_verdict = ?, ai_reason = ?, ai_model = ?
+                {notify_sql}{att_sql}
             WHERE canonical_key = ?
             """,
             (
@@ -355,6 +459,30 @@ class SeenDB:
             ),
         )
         self.conn.commit()
+
+    def bump_ai_attempt(self, canonical_key: str, *, clear_notify: bool = False) -> None:
+        notify_sql = ", ai_notify = 0" if clear_notify else ""
+        self.conn.execute(
+            f"""
+            UPDATE listings
+            SET ai_attempts = COALESCE(ai_attempts, 0) + 1 {notify_sql}
+            WHERE canonical_key = ?
+            """,
+            (canonical_key,),
+        )
+        self.conn.commit()
+
+    def count_unverified_bargains(self, max_attempts: int = 3) -> int:
+        row = self.conn.execute(
+            """
+            SELECT COUNT(*) FROM listings
+            WHERE was_bargain = 1 AND ai_score IS NULL
+              AND (ai_confirmed IS NULL OR ai_confirmed = 1)
+              AND (ai_notify = 1 OR COALESCE(ai_attempts, 0) < ?)
+            """,
+            (max_attempts,),
+        ).fetchone()
+        return int(row[0] if row else 0)
 
     def close(self) -> None:
         self.conn.close()
@@ -1404,9 +1532,9 @@ def fetch_leboncoin(client: httpx.Client, token: str, urls: list[str]) -> tuple[
 # ---------------------------------------------------------------------------
 
 
-def _fmt_ai_cell(b: Listing) -> str:
+def _fmt_ai_cell(b: Listing, ai_queued: bool = False) -> str:
     if b.ai_score is None:
-        return "—"
+        return "⏳" if ai_queued else "—"
     mark = "✓" if b.ai_confirmed is not False else "✗"
     return f"{mark} {b.ai_score}/10"
 
@@ -1419,11 +1547,19 @@ def render_markdown(
     near_misses: list[Listing],
     make_offers: list[Listing],
     show_all: bool,
+    ai_queued_count: int = 0,
 ) -> str:
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     lines = [
         f"# {profile.title} — {now_str}",
         "",
+    ]
+    if ai_queued_count > 0:
+        lines += [
+            f"> _Gemini verification running in background ({ai_queued_count} queued). Live ratings & confirmed alerts follow automatically._",
+            "",
+        ]
+    lines += [
         "## Platform Coverage",
         "",
         "| Platform | Status | Scanned | Bargains | New/Drops | Details |",
@@ -1449,7 +1585,7 @@ def render_markdown(
                 safe_title = b.title.replace("|", "/")[:52]
                 notes_str = ", ".join(b.notes[:2])
                 lines.append(
-                    f"| {_fmt_ai_cell(b)} | {ship_mark}€{b.total_eur:.2f} | €{b.threshold_eur:.0f} | {b.platform} | "
+                    f"| {_fmt_ai_cell(b, ai_queued_count > 0)} | {ship_mark}€{b.total_eur:.2f} | €{b.threshold_eur:.0f} | {b.platform} | "
                     f"{notes_str} | {safe_title} | [Open]({b.url}) |"
                 )
 
@@ -1470,7 +1606,7 @@ def render_markdown(
             safe_title = b.title.replace("|", "/")[:55]
             notes_str = ", ".join(b.notes[:2]) if b.notes else b.location[:22]
             lines.append(
-                f"| {idx} | {_fmt_ai_cell(b)} | **{b.matched_category}**{cog_tag}{drop_tag} — {safe_title} | "
+                f"| {idx} | {_fmt_ai_cell(b, ai_queued_count > 0)} | **{b.matched_category}**{cog_tag}{drop_tag} — {safe_title} | "
                 f"{ship_mark}€{b.total_eur:.2f} | €{b.threshold_eur:.0f} | "
                 f"{b.discount_pct:.0f}% | {b.platform} | {notes_str} | [Open]({b.url}) |"
             )
@@ -1546,6 +1682,8 @@ def send_notifications(
     profile: HuntProfile,
     secrets: dict[str, str],
     bargains: list[Listing],
+    *,
+    tag_unverified: bool = False,
 ) -> None:
     if not bargains:
         return
@@ -1554,10 +1692,16 @@ def send_notifications(
     for b in top:
         drop = f" [DROP -€{b.price_drop_eur:.0f}]" if b.price_drop_eur > 0 else ""
         cog = " ⚙️" if b.is_fixer_pick else ""
-        ai_tag = f"[★{b.ai_score}/10] " if b.ai_score is not None else ""
+        if b.ai_score is not None:
+            ai_tag = f"[★{b.ai_score}/10] "
+        elif tag_unverified:
+            ai_tag = "[unverified] "
+        else:
+            ai_tag = ""
+        limit_str = f" (≤€{b.threshold_eur:.0f})" if b.threshold_eur > 0 else ""
         ai_line = f"\n  AI: {b.ai_reason}" if b.ai_reason else ""
         summary_lines.append(
-            f"• {ai_tag}{b.matched_category}{cog}{drop}: €{b.total_eur:.0f} (≤€{b.threshold_eur:.0f}) "
+            f"• {ai_tag}{b.matched_category}{cog}{drop}: €{b.total_eur:.0f}{limit_str} "
             f"[{b.platform}] {b.title[:55]}{ai_line}\n  {b.url}"
         )
     body = "\n".join(summary_lines)
@@ -1609,6 +1753,168 @@ def send_notifications(
 
 
 # ---------------------------------------------------------------------------
+# Detached Background AI Worker
+# ---------------------------------------------------------------------------
+
+
+def spawn_ai_worker(profile_name: str, db_path: Path, args: argparse.Namespace) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = STATE_DIR / f"ai-{profile_name}.log"
+    if log_path.is_file() and log_path.stat().st_size > 262144:
+        try:
+            log_path.write_text("", encoding="utf-8")
+        except OSError:
+            pass
+
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        profile_name,
+        "--ai-worker",
+        "--db",
+        str(db_path),
+        "--ai-min-score",
+        str(args.ai_min_score),
+        "--ai-max",
+        str(args.ai_max),
+        "--ai-batch-size",
+        str(args.ai_batch_size),
+    ]
+    if args.ai_model:
+        cmd.extend(["--ai-model", args.ai_model])
+    if args.no_notify:
+        cmd.append("--no-notify")
+    if args.debug:
+        cmd.append("--debug")
+
+    try:
+        log_fh = log_path.open("ab")
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=log_fh,
+            start_new_session=True,
+            close_fds=True,
+        )
+        log_fh.close()
+    except Exception as exc:
+        print(f"[warn] failed to spawn background AI worker for {profile_name}: {exc}", file=sys.stderr)
+
+
+def run_ai_worker(profile: HuntProfile, args: argparse.Namespace, secrets: dict[str, str], db_path: Path) -> int:
+    gemini_keys = load_gemini_keys()
+    if not gemini_keys:
+        return 0
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = STATE_DIR / f"ai-{profile.name}.lock"
+    lock_fh = lock_path.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_fh.close()
+        return 0
+
+    models = list(DEFAULT_GEMINI_MODELS)
+    if args.ai_model:
+        models = [args.ai_model] + [m for m in models if m != args.ai_model]
+
+    rank_fn = profile.rank_score or (lambda x: x.discount_pct + (12.0 if x.price_drop_eur > 0 else 0.0))
+    db = SeenDB(db_path, min_drop_eur=profile.min_drop_eur)
+    backfill_remaining = max(0, args.ai_max)
+
+    try:
+        with httpx.Client(follow_redirects=True) as client:
+            while True:
+                # 1. Always process brand-new / price-drop deals FIRST so alerts never wait on backfill
+                priority_items = db.get_notify_pending_bargains(profile, limit=args.ai_batch_size)
+                if priority_items:
+                    verified = verify_deals_batch_with_gemini(
+                        client,
+                        profile,
+                        priority_items,
+                        gemini_keys,
+                        models=models,
+                        batch_size=args.ai_batch_size,
+                        max_workers=3,
+                        debug=args.debug,
+                    )
+                    verified_map = {item.canonical_key: item for item in verified}
+                    to_notify: list[Listing] = []
+
+                    for item in priority_items:
+                        v = verified_map.get(item.canonical_key)
+                        if v is not None:
+                            db.update_ai_result(v, clear_notify=True, inc_attempts=True)
+                            if v.ai_confirmed is not False and (v.ai_score is None or v.ai_score >= args.ai_min_score):
+                                to_notify.append(v)
+                        else:
+                            # Gemini failed/rate-limited; clear notify flag and still alert unverified so steals aren't missed
+                            db.bump_ai_attempt(item.canonical_key, clear_notify=True)
+                            to_notify.append(item)
+
+                    if to_notify and not args.no_notify:
+                        to_notify.sort(
+                            key=lambda it: (it.ai_score if it.ai_score is not None else 6, rank_fn(it)),
+                            reverse=True,
+                        )
+                        send_notifications(client, profile, secrets, to_notify, tag_unverified=True)
+                    print(
+                        f"[{datetime.now().strftime('%H:%M:%S')}] {profile.name}: priority batch={len(priority_items)} "
+                        f"verified={len(verified_map)} notified={len(to_notify)}",
+                        flush=True,
+                    )
+                    continue
+
+                # 2. Silently backfill older unrated deals in small batches (re-checking priority queue between batches)
+                if backfill_remaining > 0:
+                    batch_limit = min(args.ai_batch_size, backfill_remaining)
+                    backfill_items = db.get_unverified_bargains(
+                        profile,
+                        batch_limit,
+                        set(),
+                        max_age_hours=72,
+                        max_attempts=3,
+                    )
+                    if not backfill_items:
+                        break
+                    verified = verify_deals_batch_with_gemini(
+                        client,
+                        profile,
+                        backfill_items,
+                        gemini_keys,
+                        models=models,
+                        batch_size=args.ai_batch_size,
+                        max_workers=3,
+                        debug=args.debug,
+                    )
+                    verified_keys = {item.canonical_key for item in verified}
+                    for item in backfill_items:
+                        if item.canonical_key in verified_keys:
+                            db.update_ai_result(item, clear_notify=False, inc_attempts=True)
+                        else:
+                            db.bump_ai_attempt(item.canonical_key, clear_notify=False)
+                    backfill_remaining -= len(backfill_items)
+                    print(
+                        f"[{datetime.now().strftime('%H:%M:%S')}] {profile.name}: backfill batch={len(backfill_items)} "
+                        f"verified={len(verified_keys)}",
+                        flush=True,
+                    )
+                    continue
+
+                break
+    finally:
+        db.close()
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        lock_fh.close()
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Sweep Orchestrator & CLI
 # ---------------------------------------------------------------------------
 
@@ -1619,9 +1925,14 @@ def run_sweep(
     selected: list[str],
     secrets: dict[str, str],
     db: SeenDB,
+    db_path: Path,
     report_path: Path,
 ) -> None:
     db.prune_hard_junk(profile)
+
+    gemini_keys = [] if args.no_ai else load_gemini_keys()
+    use_bg_ai = bool(gemini_keys) and args.ai_max > 0 and args.ai_bg and not args.ai_all
+    queue_ai_notify = use_bg_ai and not args.no_notify
 
     statuses: list[PlatformStatus] = []
     display_bargains: list[Listing] = []
@@ -1762,7 +2073,11 @@ def run_sweep(
             st.raw_hits = len(raw_items)
             for item in raw_items:
                 is_bargain, reason = profile.classify(item)
-                should_alert, drop = db.record_and_check_new(item, is_bargain)
+                should_alert, drop = db.record_and_check_new(
+                    item,
+                    is_bargain,
+                    queue_ai_notify=queue_ai_notify,
+                )
                 if is_bargain:
                     st.bargains += 1
                     item.price_drop_eur = drop
@@ -1795,9 +2110,13 @@ def run_sweep(
         notify_bargains.sort(key=rank_fn, reverse=True)
         near_misses.sort(key=lambda x: (x.total_eur / x.threshold_eur) if x.threshold_eur else 99.0)
 
-        # Step 2: Batched Gemini webpage verification & 1-10 deal scoring
-        gemini_keys = [] if args.no_ai else load_gemini_keys()
-        if gemini_keys and args.ai_max > 0:
+        ai_queued_count = 0
+        if use_bg_ai:
+            ai_queued_count = db.count_unverified_bargains(max_attempts=3)
+            if ai_queued_count > 0:
+                spawn_ai_worker(profile.name, db_path, args)
+        elif gemini_keys and args.ai_max > 0:
+            # Foreground/interactive mode: verify synchronously so stdout report includes ratings
             models = list(DEFAULT_GEMINI_MODELS)
             if args.ai_model:
                 models = [args.ai_model] + [m for m in models if m != args.ai_model]
@@ -1815,11 +2134,11 @@ def run_sweep(
                 queued_keys.add(item.canonical_key)
                 to_verify.append(item)
 
-            # Use any remaining batch budget to backfill recent unrated bargains in seen.db
             remaining = args.ai_max - len(to_verify)
             if remaining > 0:
-                backfill_items = db.get_unverified_bargains(remaining, queued_keys, max_age_hours=72)
-                to_verify.extend(backfill_items)
+                to_verify.extend(
+                    db.get_unverified_bargains(profile, remaining, queued_keys, max_age_hours=72, max_attempts=3)
+                )
 
             if to_verify:
                 verified = verify_deals_batch_with_gemini(
@@ -1829,10 +2148,15 @@ def run_sweep(
                     gemini_keys,
                     models=models,
                     batch_size=args.ai_batch_size,
+                    max_workers=3,
                     debug=args.debug,
                 )
-                for item in verified:
-                    db.update_ai_result(item)
+                verified_keys = {item.canonical_key for item in verified}
+                for item in to_verify:
+                    if item.canonical_key in verified_keys:
+                        db.update_ai_result(item, clear_notify=True, inc_attempts=True)
+                    else:
+                        db.bump_ai_attempt(item.canonical_key, clear_notify=False)
 
         def ai_passes(item: Listing) -> bool:
             if item.ai_score is None:
@@ -1859,12 +2183,14 @@ def run_sweep(
             near_misses,
             make_offers,
             show_all=args.include_seen,
+            ai_queued_count=ai_queued_count,
         )
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(report, encoding="utf-8")
         print(report)
 
-        if not args.no_notify and notify_bargains:
+        # In --ai-bg mode the detached worker sends ntfy right after the priority batch finishes
+        if not use_bg_ai and not args.no_notify and notify_bargains:
             send_notifications(client, profile, secrets, notify_bargains)
 
 
@@ -1917,9 +2243,19 @@ def main() -> int:
         help="Disable Step-2 Gemini webpage verification and 1-10 scoring",
     )
     parser.add_argument(
+        "--ai-bg",
+        action="store_true",
+        help="Run Step-2 Gemini verification & alerts in a detached background worker (non-blocking)",
+    )
+    parser.add_argument(
+        "--ai-worker",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
         "--ai-all",
         action="store_true",
-        help="Run Gemini verification on all displayed bargains (even already-seen ones)",
+        help="Run Gemini verification synchronously on all displayed bargains (even already-seen ones)",
     )
     parser.add_argument(
         "--ai-min-score",
@@ -1931,7 +2267,7 @@ def main() -> int:
         "--ai-max",
         type=int,
         default=24,
-        help="Maximum listings to verify with Gemini per sweep (default: 24)",
+        help="Maximum listings to verify with Gemini per sweep/worker backfill (default: 24)",
     )
     parser.add_argument(
         "--ai-batch-size",
@@ -1978,6 +2314,14 @@ def main() -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+    data_dir = XDG_DATA / profile.data_dir_name
+    db_path = args.db or (data_dir / "seen.db")
+    report_path = data_dir / "latest-report.md"
+    secrets = load_secrets()
+
+    if args.ai_worker:
+        return run_ai_worker(profile, args, secrets, db_path)
+
     if args.free_only:
         selected = list(profile.free_platforms)
     elif args.platforms:
@@ -1988,16 +2332,11 @@ def main() -> int:
     if args.skip_apify:
         selected = [p for p in selected if p not in {"subito", "leboncoin"}]
 
-    data_dir = XDG_DATA / profile.data_dir_name
-    db_path = args.db or (data_dir / "seen.db")
-    report_path = data_dir / "latest-report.md"
-
-    secrets = load_secrets()
     db = SeenDB(db_path, min_drop_eur=profile.min_drop_eur)
 
     try:
         while True:
-            run_sweep(profile, args, selected, secrets, db, report_path)
+            run_sweep(profile, args, selected, secrets, db, db_path, report_path)
             if args.watch <= 0:
                 break
             print(f"[watch:{profile.name}] Sleeping {args.watch:g} min before next sweep...", file=sys.stderr)

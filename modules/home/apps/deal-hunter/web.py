@@ -140,6 +140,7 @@ def dismiss_deal(db_path: Path, canonical_key: str) -> None:
         return
     conn = sqlite3.connect(db_path, timeout=5.0)
     try:
+        conn.execute("PRAGMA busy_timeout=5000")
         cols = {row[1] for row in conn.execute("PRAGMA table_info(listings)").fetchall()}
         for col, col_type in (
             ("ai_score", "INTEGER"),
@@ -147,13 +148,15 @@ def dismiss_deal(db_path: Path, canonical_key: str) -> None:
             ("ai_verdict", "TEXT"),
             ("ai_reason", "TEXT"),
             ("ai_model", "TEXT"),
+            ("ai_notify", "INTEGER DEFAULT 0"),
         ):
             if col not in cols:
                 conn.execute(f"ALTER TABLE listings ADD COLUMN {col} {col_type}")
         conn.execute(
             """
             UPDATE listings
-            SET ai_confirmed = 0, ai_score = 0, ai_verdict = 'DISMISSED', ai_reason = 'Dismissed manually'
+            SET ai_confirmed = 0, ai_score = 0, ai_verdict = 'DISMISSED',
+                ai_reason = 'Dismissed manually', ai_notify = 0
             WHERE canonical_key = ?
             """,
             (canonical_key,),
@@ -167,6 +170,7 @@ def query_deals(db_path: Path, window: str, plat: str, q: str) -> tuple[list[dic
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA busy_timeout=5000")
         cols = {row[1] for row in conn.execute("PRAGMA table_info(listings)").fetchall()}
         has_ai = "ai_score" in cols and "ai_confirmed" in cols
         if has_ai:
@@ -175,9 +179,11 @@ def query_deals(db_path: Path, window: str, plat: str, q: str) -> tuple[list[dic
                 f"(ai_confirmed=1 AND (ai_score IS NULL OR ai_score>={MIN_VISIBLE_SCORE})))"
             )
             rejected_filter = f"was_bargain=1 AND (ai_confirmed=0 OR (ai_score IS NOT NULL AND ai_score<{MIN_VISIBLE_SCORE}))"
+            queued_filter = "was_bargain=1 AND ai_score IS NULL AND (ai_confirmed IS NULL OR ai_confirmed=1)"
         else:
             valid_filter = "was_bargain=1"
             rejected_filter = "0"
+            queued_filter = "0"
 
         now = datetime.now(timezone.utc)
         t24 = (now - timedelta(hours=24)).isoformat()
@@ -189,6 +195,7 @@ def query_deals(db_path: Path, window: str, plat: str, q: str) -> tuple[list[dic
             "live": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {valid_filter} AND last_seen>=?", (t24,)).fetchone()[0],
             "all": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {valid_filter}").fetchone()[0],
             "rejected": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {rejected_filter}").fetchone()[0] if has_ai else 0,
+            "queued": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {queued_filter}").fetchone()[0] if has_ai else 0,
         }
 
         where = [rejected_filter] if (window == "rejected" and has_ai) else [valid_filter]
@@ -252,16 +259,17 @@ tr:hover td{background:#18191e}
 .ai-hi{background:rgba(59,179,106,0.18);border:1px solid #3bb36a;color:#4cd47d}
 .ai-mid{background:rgba(212,163,75,0.16);border:1px solid #d4a34b;color:#e5b75f}
 .ai-low{background:rgba(224,85,85,0.16);border:1px solid #e05555;color:#ea6969}
+.ai-wait{background:rgba(76,80,188,0.16);border:1px solid #4c50bc;color:#b5b7c0}
 pre{background:#131418;border:1px solid #27282f;padding:12px;overflow:auto;white-space:pre-wrap;font-size:12px}
 @media(max-width:720px){.hide-m{display:none}}
 """
 
 
-def render_ai_badge(score: int | None, verdict: str = "") -> str:
+def render_ai_badge(score: int | None, verdict: str = "", ai_enabled: bool = False) -> str:
     if verdict == "DISMISSED":
         return "<span class='ai ai-low'>✕</span>"
     if score is None:
-        return "<span class=meta>—</span>"
+        return "<span class='ai ai-wait'>⏳ AI</span>" if ai_enabled else "<span class=meta>—</span>"
     cls = "ai-hi" if score >= 8 else ("ai-mid" if score >= 6 else "ai-low")
     return f"<span class='ai {cls}'>★ {score}/10</span>"
 
@@ -316,11 +324,21 @@ class Handler(BaseHTTPRequestHandler):
             return "/?" + urlencode({k: v for k, v in base.items() if v})
 
         cur_back = link()
+        ai_enabled = has_gemini_key()
+
+        rows: list[dict] = []
+        counts: dict[str, int] = {}
+        if prof in dbs and dbs[prof].is_file():
+            rows, counts = query_deals(dbs[prof], window, plat, q)
 
         body: list[str] = [f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Deal Hunter</title><style>{CSS}</style>"]
 
         bat = battery_info()
-        ai_note = "Gemini: ON" if has_gemini_key() else "Gemini: no key"
+        queued = counts.get("queued", 0)
+        if ai_enabled:
+            ai_note = f"Gemini: ON ({queued} queued)" if queued > 0 else "Gemini: ON"
+        else:
+            ai_note = "Gemini: no key"
         rep_note = ""
         if prof in dbs:
             rep = dbs[prof].parent / "latest-report.md"
@@ -342,7 +360,6 @@ class Handler(BaseHTTPRequestHandler):
                 f"<p class=meta>Profile <b>{html.escape(prof)}</b> is configured and queued — waiting for its first sweep on the S5 (runs automatically on the next 5-minute tick).</p>"
             )
         else:
-            rows, counts = query_deals(dbs[prof], window, plat, q)
             win_defs = [
                 ("24h", f"New 24h ({counts['24h']})"),
                 ("72h", f"New 72h ({counts['72h']})"),
@@ -404,7 +421,7 @@ class Handler(BaseHTTPRequestHandler):
                         body.append(
                             "<tr>"
                             f"<td class=p>{p_html}</td>"
-                            f"<td>{render_ai_badge(r.get('ai_score'), str(r.get('ai_verdict') or ''))}</td>"
+                            f"<td>{render_ai_badge(r.get('ai_score'), str(r.get('ai_verdict') or ''), ai_enabled)}</td>"
                             f"<td><a href='{html.escape(r['url'])}' target=_blank rel=noopener>{html.escape(r['title'])}</a>{reason_html}</td>"
                             f"<td><span class=tag>{html.escape(r['platform'])}</span></td>"
                             f"<td class=hide-m>{html.escape(r.get('matched_category') or '')}</td>"
