@@ -11,16 +11,8 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/deal-hunter"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 mkdir -p "$STATE_DIR"
 
-# Prevent overlapping S5 runner invocations if a sweep runs long
-if command -v flock >/dev/null 2>&1; then
-  exec 9>"$STATE_DIR/s5-runner.lock"
-  if ! flock -n 9; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] previous runner still active; skipping tick"
-    exit 0
-  fi
-fi
-
-# Keep tiny LAN dashboard alive on :8080 (auto-restarts whenever web.py changes in git)
+# Keep tiny LAN dashboard alive on :8080 (auto-restarts whenever web.py changes in git).
+# Runs BEFORE acquiring the runner lock so web.py never inherits and holds the flock FD forever.
 if [ -f "$WEB" ]; then
   WEB_PID_FILE="$STATE_DIR/web.pid"
   WEB_HASH_FILE="$STATE_DIR/web.sha256"
@@ -29,10 +21,22 @@ if [ -f "$WEB" ]; then
   OLD_PID="$(cat "$WEB_PID_FILE" 2>/dev/null || true)"
 
   if [ -z "$OLD_PID" ] || ! kill -0 "$OLD_PID" 2>/dev/null || [ "$CUR_HASH" != "$OLD_HASH" ]; then
-    [ -n "$OLD_PID" ] && kill "$OLD_PID" 2>/dev/null || true
+    if [ -n "$OLD_PID" ]; then
+      kill "$OLD_PID" 2>/dev/null || true
+      sleep 0.3
+    fi
     nohup python3 "$WEB" --port 8080 </dev/null >/dev/null 2>&1 &
     printf '%s\n' "$!" > "$WEB_PID_FILE"
     printf '%s\n' "$CUR_HASH" > "$WEB_HASH_FILE"
+  fi
+fi
+
+# Prevent overlapping S5 runner invocations (v2 lock path escapes any leaked fd on s5-runner.lock)
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$STATE_DIR/s5-runner-v2.lock"
+  if ! flock -n 9; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] previous runner still active; skipping tick"
+    exit 0
   fi
 fi
 
@@ -78,6 +82,6 @@ for entry in "${ORDERED[@]}"; do
     sleep "$INTER_PROFILE_SLEEP"
   fi
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] profile=$PROFILE"
-  python3 "$ENGINE" "$PROFILE" --free-only --ai-bg
+  python3 "$ENGINE" "$PROFILE" --free-only --ai-bg 9>&-
   RAN=$((RAN + 1))
 done
