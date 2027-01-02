@@ -576,4 +576,12 @@ PROFILE = HuntProfile(
     ntfy_priority=lambda deals: "high" if any(d.total_eur <= 35 for d in deals[:8]) else "default",
     rank_score=lambda d: d.discount_pct + (15.0 if d.is_fixer_pick else 0.0) + (12.0 if d.price_drop_eur > 0 else 0.0),
     debug_ignore_reasons={"no Nikon 1 signal", "non-Nikon-1 mount/camera"},
+    ai_context=(
+        "Buyer hunts Nikon 1 CX-mount cameras, 1 Nikkor lenses, FT1 adapters, and cheap 'broken' kits across EU. "
+        "HIGH VALUE: Kits with 'black screen / dark photo / aperture error / Objektiv defekt' are almost always the €1 plastic "
+        "aperture cog defect inside the 10-30mm lens (easy fix!). Rare primes (32mm f/1.2, 18.5mm f/1.8, 10mm f/2.8, 6.7-13mm, "
+        "30-110mm, PD-Zoom, FT1) and V2/V3/J5/AW1 bodies are especially valuable. "
+        "INSTANT REJECT (confirmed=false, score 1-3): standalone bags/chargers/batteries/straps/caps/manuals/empty boxes, "
+        "wrong mounts (F-mount DSLR / Z-mount / Coolpix), dead water-damaged bodies, wanted ads, or reserved/sold listings."
+    ),
 )

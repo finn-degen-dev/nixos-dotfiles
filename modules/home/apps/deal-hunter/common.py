@@ -78,6 +78,14 @@ class Listing:
     is_fixer_pick: bool = False
     reject_reason: str = ""
 
+    # Populated by Step-2 Gemini webpage verification
+    ai_score: int | None = None
+    ai_confirmed: bool | None = None
+    ai_verdict: str = ""
+    ai_reason: str = ""
+    ai_model: str = ""
+    ai_page_checked: bool = False
+
     @property
     def canonical_key(self) -> str:
         clean_id = self.listing_id.strip() if self.listing_id else ""
@@ -129,6 +137,7 @@ class HuntProfile:
     ntfy_priority: Callable[[list[Listing]], str] | None = None
     rank_score: Callable[[Listing], float] | None = None
     debug_ignore_reasons: set[str] = field(default_factory=set)
+    ai_context: str = ""
 
 
 def parse_price(value: Any) -> tuple[float | None, str]:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Modular Pan-European Deal Hunter Engine (zero-LLM, EU customs union only)."""
+"""Modular Pan-European Deal Hunter Engine (EU customs union only + optional Gemini webpage check)."""
 from __future__ import annotations
 
 import argparse
@@ -20,6 +20,11 @@ import httpx
 from bs4 import BeautifulSoup
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ai_verify import (  # noqa: E402
+    DEFAULT_GEMINI_MODELS,
+    load_gemini_keys,
+    verify_deal_with_gemini,
+)
 from common import (  # noqa: E402
     HuntProfile,
     Listing,
@@ -157,12 +162,26 @@ class SeenDB:
             )
             """
         )
+        # Seamlessly migrate existing databases to store Gemini verification verdicts
+        existing_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(listings)").fetchall()}
+        for col, col_type in (
+            ("ai_score", "INTEGER"),
+            ("ai_confirmed", "INTEGER"),
+            ("ai_verdict", "TEXT"),
+            ("ai_reason", "TEXT"),
+            ("ai_model", "TEXT"),
+        ):
+            if col not in existing_cols:
+                self.conn.execute(f"ALTER TABLE listings ADD COLUMN {col} {col_type}")
         self.conn.commit()
 
     def record_and_check_new(self, item: Listing, is_bargain: bool) -> tuple[bool, float]:
         now = datetime.now(timezone.utc).isoformat()
         row = self.conn.execute(
-            "SELECT lowest_price_eur, was_bargain FROM listings WHERE canonical_key = ?",
+            """
+            SELECT lowest_price_eur, was_bargain, ai_score, ai_confirmed, ai_verdict, ai_reason, ai_model
+            FROM listings WHERE canonical_key = ?
+            """,
             (item.canonical_key,),
         ).fetchone()
 
@@ -191,11 +210,18 @@ class SeenDB:
             self.conn.commit()
             return (is_bargain, 0.0)
 
-        prev_lowest, prev_was_bargain = row
+        prev_lowest, prev_was_bargain, ai_score, ai_confirmed, ai_verdict, ai_reason, ai_model = row
         drop = 0.0
         if prev_lowest is not None and price_now > 0 and (prev_lowest - price_now) >= self.min_drop_eur:
             drop = round(prev_lowest - price_now, 2)
         new_lowest = min(prev_lowest, price_now) if prev_lowest is not None and price_now > 0 else price_now
+
+        if ai_score is not None and drop < self.min_drop_eur:
+            item.ai_score = int(ai_score)
+            item.ai_confirmed = None if ai_confirmed is None else bool(ai_confirmed)
+            item.ai_verdict = str(ai_verdict or "")
+            item.ai_reason = str(ai_reason or "")
+            item.ai_model = str(ai_model or "")
 
         self.conn.execute(
             """
@@ -218,6 +244,24 @@ class SeenDB:
 
         should_alert = is_bargain and (not prev_was_bargain or drop >= self.min_drop_eur)
         return (should_alert, drop)
+
+    def update_ai_result(self, item: Listing) -> None:
+        self.conn.execute(
+            """
+            UPDATE listings
+            SET ai_score = ?, ai_confirmed = ?, ai_verdict = ?, ai_reason = ?, ai_model = ?
+            WHERE canonical_key = ?
+            """,
+            (
+                item.ai_score,
+                None if item.ai_confirmed is None else (1 if item.ai_confirmed else 0),
+                item.ai_verdict,
+                item.ai_reason,
+                item.ai_model,
+                item.canonical_key,
+            ),
+        )
+        self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()
@@ -435,6 +479,7 @@ def scrape_kleinanzeigen_html(
             )
         )
     return out
+
 
 def fetch_kleinanzeigen(
     client: httpx.Client,
@@ -1266,10 +1311,18 @@ def fetch_leboncoin(client: httpx.Client, token: str, urls: list[str]) -> tuple[
 # ---------------------------------------------------------------------------
 
 
+def _fmt_ai_cell(b: Listing) -> str:
+    if b.ai_score is None:
+        return "—"
+    mark = "✓" if b.ai_confirmed is not False else "✗"
+    return f"{mark} {b.ai_score}/10"
+
+
 def render_markdown(
     profile: HuntProfile,
     statuses: list[PlatformStatus],
     bargains: list[Listing],
+    rejected_ai: list[Listing],
     near_misses: list[Listing],
     make_offers: list[Listing],
     show_all: bool,
@@ -1293,17 +1346,17 @@ def render_markdown(
         if fixer_picks:
             lines += [
                 "",
-                f"## ⚙️ Cheap Fixer & Likely Cog-Defect Picks ({len(fixer_picks)})",
+                f"## ⚙️ Cheap Fixer Picks ({len(fixer_picks)})",
                 "",
-                "| Total (€) | Limit (€) | Platform | Notes | Title | Link |",
-                "| ---: | ---: | :--- | :--- | :--- | :--- |",
+                "| AI | Total (€) | Limit (€) | Platform | Notes | Title | Link |",
+                "| :---: | ---: | ---: | :--- | :--- | :--- | :--- |",
             ]
-            for b in sorted(fixer_picks, key=lambda x: x.total_eur)[:15]:
+            for b in sorted(fixer_picks, key=lambda x: (-(x.ai_score or 0), x.total_eur))[:15]:
                 ship_mark = "~" if b.shipping_estimated else ""
-                safe_title = b.title.replace("|", "/")[:55]
+                safe_title = b.title.replace("|", "/")[:52]
                 notes_str = ", ".join(b.notes[:2])
                 lines.append(
-                    f"| {ship_mark}€{b.total_eur:.2f} | €{b.threshold_eur:.0f} | {b.platform} | "
+                    f"| {_fmt_ai_cell(b)} | {ship_mark}€{b.total_eur:.2f} | €{b.threshold_eur:.0f} | {b.platform} | "
                     f"{notes_str} | {safe_title} | [Open]({b.url}) |"
                 )
 
@@ -1314,17 +1367,17 @@ def render_markdown(
         lines.append(profile.empty_message)
     else:
         lines += [
-            "| # | Deal | Total (€) | Limit (€) | Save | Platform | Notes | Link |",
-            "| ---: | :--- | ---: | ---: | ---: | :--- | :--- | :--- |",
+            "| # | AI | Deal | Total (€) | Limit (€) | Save | Platform | Notes | Link |",
+            "| ---: | :---: | :--- | ---: | ---: | ---: | :--- | :--- | :--- |",
         ]
         for idx, b in enumerate(bargains, 1):
             drop_tag = f" 🔥-€{b.price_drop_eur:.0f}" if b.price_drop_eur > 0 else ""
             cog_tag = " ⚙️" if b.is_fixer_pick else ""
             ship_mark = "~" if b.shipping_estimated else ""
-            safe_title = b.title.replace("|", "/")[:58]
+            safe_title = b.title.replace("|", "/")[:55]
             notes_str = ", ".join(b.notes[:2]) if b.notes else b.location[:22]
             lines.append(
-                f"| {idx} | **{b.matched_category}**{cog_tag}{drop_tag} — {safe_title} | "
+                f"| {idx} | {_fmt_ai_cell(b)} | **{b.matched_category}**{cog_tag}{drop_tag} — {safe_title} | "
                 f"{ship_mark}€{b.total_eur:.2f} | €{b.threshold_eur:.0f} | "
                 f"{b.discount_pct:.0f}% | {b.platform} | {notes_str} | [Open]({b.url}) |"
             )
@@ -1333,14 +1386,34 @@ def render_markdown(
         for idx, b in enumerate(bargains[:8], 1):
             notes_str = f" · _{', '.join(b.notes)}_" if b.notes else ""
             drop_str = f" (**PRICE DROP -€{b.price_drop_eur:.2f}!**)" if b.price_drop_eur > 0 else ""
+            ai_hdr = f" · ★ **{b.ai_score}/10** ({b.ai_verdict})" if b.ai_score is not None else ""
             lines += [
-                f"### {idx}. {b.matched_category} — €{b.total_eur:.2f} (max €{b.threshold_eur:.0f}, -{b.discount_pct:.0f}%){drop_str}",
+                f"### {idx}. {b.matched_category} — €{b.total_eur:.2f} (max €{b.threshold_eur:.0f}, -{b.discount_pct:.0f}%){ai_hdr}{drop_str}",
                 f"- **Title:** {b.title}",
                 f"- **Price:** €{b.price_eur:.2f} + {'~' if b.shipping_estimated else ''}€{b.shipping_eur:.2f} shipping{notes_str}",
                 f"- **Source:** `{b.platform}` ({b.location or b.country})",
+            ]
+            if b.ai_reason:
+                lines.append(f"- **Gemini ({b.ai_model or 'ai'}):** {b.ai_reason}")
+            lines += [
                 f"- **Link:** {b.url}",
                 "",
             ]
+
+    if rejected_ai:
+        lines += [
+            "",
+            f"## 🚫 Filtered Out by Gemini Webpage Check ({len(rejected_ai)})",
+            "",
+            "| AI | Total (€) | Platform | Reason | Title | Link |",
+            "| :---: | ---: | :--- | :--- | :--- | :--- |",
+        ]
+        for r in rejected_ai[:15]:
+            safe_title = r.title.replace("|", "/")[:45]
+            safe_reason = (r.ai_reason or r.ai_verdict or "rejected").replace("|", "/")[:75]
+            lines.append(
+                f"| {_fmt_ai_cell(r)} | €{r.total_eur:.2f} | {r.platform} | {safe_reason} | {safe_title} | [Open]({r.url}) |"
+            )
 
     if profile.show_near_misses and near_misses:
         lines += [
@@ -1388,9 +1461,11 @@ def send_notifications(
     for b in top:
         drop = f" [DROP -€{b.price_drop_eur:.0f}]" if b.price_drop_eur > 0 else ""
         cog = " ⚙️" if b.is_fixer_pick else ""
+        ai_tag = f"[★{b.ai_score}/10] " if b.ai_score is not None else ""
+        ai_line = f"\n  AI: {b.ai_reason}" if b.ai_reason else ""
         summary_lines.append(
-            f"• {b.matched_category}{cog}{drop}: €{b.total_eur:.0f} (≤€{b.threshold_eur:.0f}) "
-            f"[{b.platform}] {b.title[:55]}\n  {b.url}"
+            f"• {ai_tag}{b.matched_category}{cog}{drop}: €{b.total_eur:.0f} (≤€{b.threshold_eur:.0f}) "
+            f"[{b.platform}] {b.title[:55]}{ai_line}\n  {b.url}"
         )
     body = "\n".join(summary_lines)
     title = (
@@ -1399,6 +1474,8 @@ def send_notifications(
         else f"{profile.title}: {len(bargains)} new deal(s)!"
     )
     priority = profile.ntfy_priority(bargains) if profile.ntfy_priority else "default"
+    if any(b.ai_score is not None and b.ai_score >= 8 for b in top):
+        priority = "high"
 
     if secrets.get("NTFY_URL"):
         headers = {
@@ -1623,10 +1700,46 @@ def run_sweep(
         notify_bargains.sort(key=rank_fn, reverse=True)
         near_misses.sort(key=lambda x: (x.total_eur / x.threshold_eur) if x.threshold_eur else 99.0)
 
+        # Step 2: Gemini webpage verification & 1-10 deal scoring
+        gemini_keys = [] if args.no_ai else load_gemini_keys()
+        if gemini_keys and (notify_bargains or (args.ai_all and display_bargains)):
+            models = list(DEFAULT_GEMINI_MODELS)
+            if args.ai_model:
+                models = [args.ai_model] + [m for m in models if m != args.ai_model]
+            candidates = list(display_bargains) if args.ai_all else list(notify_bargains)
+            verified_count = 0
+            for item in candidates:
+                if verified_count >= args.ai_max:
+                    break
+                if item.ai_score is not None and not item.is_new and not args.ai_all:
+                    continue
+                if verify_deal_with_gemini(client, profile, item, gemini_keys, models=models, debug=args.debug):
+                    db.update_ai_result(item)
+                    verified_count += 1
+                    time.sleep(0.35)
+
+        def ai_passes(item: Listing) -> bool:
+            if item.ai_score is None:
+                return True
+            if item.ai_confirmed is False:
+                return False
+            return item.ai_score >= args.ai_min_score
+
+        rejected_ai = [b for b in display_bargains if not ai_passes(b)]
+        display_bargains = [b for b in display_bargains if ai_passes(b)]
+        notify_bargains = [b for b in notify_bargains if ai_passes(b)]
+
+        def final_rank(item: Listing) -> tuple[int, float]:
+            return (item.ai_score if item.ai_score is not None else 6, rank_fn(item))
+
+        display_bargains.sort(key=final_rank, reverse=True)
+        notify_bargains.sort(key=final_rank, reverse=True)
+
         report = render_markdown(
             profile,
             statuses,
             display_bargains,
+            rejected_ai,
             near_misses,
             make_offers,
             show_all=args.include_seen,
@@ -1640,11 +1753,11 @@ def run_sweep(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Modular Pan-European Deal Hunter (zero-LLM, EU Only)")
+    parser = argparse.ArgumentParser(description="Modular Pan-European Deal Hunter (EU Only + Gemini Verify)")
     parser.add_argument(
         "profile",
         nargs="?",
-        help="Hunt profile name (e.g. nikon, parts, sd_card). Omit with --list to show installed profiles.",
+        help="Hunt profile name (e.g. nikon, parts, controllers, mice, sd_card). Omit with --list to show installed profiles.",
     )
     parser.add_argument(
         "--list",
@@ -1681,6 +1794,33 @@ def main() -> int:
         "--no-notify",
         action="store_true",
         help="Disable push notifications for this run",
+    )
+    parser.add_argument(
+        "--no-ai",
+        action="store_true",
+        help="Disable Step-2 Gemini webpage verification and 1-10 scoring",
+    )
+    parser.add_argument(
+        "--ai-all",
+        action="store_true",
+        help="Run Gemini verification on all displayed bargains (even already-seen ones)",
+    )
+    parser.add_argument(
+        "--ai-min-score",
+        type=int,
+        default=5,
+        help="Minimum Gemini 1-10 rating required to confirm & notify a deal (default: 5)",
+    )
+    parser.add_argument(
+        "--ai-max",
+        type=int,
+        default=8,
+        help="Maximum listings to verify with Gemini per sweep (default: 8)",
+    )
+    parser.add_argument(
+        "--ai-model",
+        default="",
+        help="Preferred Gemini model ID (default: gemini-4-hydrogen with automatic fallbacks)",
     )
     parser.add_argument(
         "--watch",

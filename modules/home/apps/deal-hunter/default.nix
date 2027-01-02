@@ -2,6 +2,8 @@
 
 let
   ntfyEnvFile = config.boredvoidater.ntfy.envFile;
+  geminiKeysFile = config.sops.secrets."gemini_api_keys".path;
+  omnirouteEnvFile = "${config.home.homeDirectory}/.config/omniroute/sops.env";
 
   pythonEnv = pkgs.python3.withPackages (ps: [
     ps.httpx
@@ -11,10 +13,13 @@ let
   dealHunterSrc = pkgs.runCommand "deal-hunter-src" { } ''
     mkdir -p $out/lib/deal-hunter/profiles
     cp ${./common.py} $out/lib/deal-hunter/common.py
+    cp ${./ai_verify.py} $out/lib/deal-hunter/ai_verify.py
     cp ${./engine.py} $out/lib/deal-hunter/engine.py
     cp ${./profiles/__init__.py} $out/lib/deal-hunter/profiles/__init__.py
     cp ${./profiles/nikon.py} $out/lib/deal-hunter/profiles/nikon.py
     cp ${./profiles/parts.py} $out/lib/deal-hunter/profiles/parts.py
+    cp ${./profiles/controllers.py} $out/lib/deal-hunter/profiles/controllers.py
+    cp ${./profiles/mice.py} $out/lib/deal-hunter/profiles/mice.py
     cp ${./profiles/sata_usb.py} $out/lib/deal-hunter/profiles/sata_usb.py
     cp ${./profiles/sd_card.py} $out/lib/deal-hunter/profiles/sd_card.py
   '';
@@ -27,6 +32,9 @@ let
       pkgs.coreutils
     ];
     text = ''
+      export DEAL_HUNTER_GEMINI_KEYS_FILE="''${DEAL_HUNTER_GEMINI_KEYS_FILE:-${geminiKeysFile}}"
+      export DEAL_HUNTER_OMNIROUTE_ENV="''${DEAL_HUNTER_OMNIROUTE_ENV:-${omnirouteEnvFile}}"
+
       if [ -r "${ntfyEnvFile}" ]; then
         while IFS='=' read -r k v || [ -n "$k" ]; do
           k="''${k%$'\r'}"
@@ -98,6 +106,16 @@ let
               ICON="computer"
               TITLE="Parts/Laptop Steals"
               ;;
+            controllers)
+              DATA_SUBDIR="controller-deals"
+              ICON="input-gaming"
+              TITLE="Controller Deals"
+              ;;
+            mice)
+              DATA_SUBDIR="mouse-deals"
+              ICON="input-mouse"
+              TITLE="Mouse Deals"
+              ;;
             sd_card)
               DATA_SUBDIR="sd-card-deals"
               ICON="media-flash"
@@ -137,6 +155,22 @@ let
     exec ${deal-hunter-sweep}/bin/deal-hunter-sweep parts "$@"
   '';
 
+  controller-deals = pkgs.writeShellScriptBin "controller-deals" ''
+    exec ${deal-hunter}/bin/deal-hunter controllers "$@"
+  '';
+
+  controller-deals-sweep = pkgs.writeShellScriptBin "controller-deals-sweep" ''
+    exec ${deal-hunter-sweep}/bin/deal-hunter-sweep controllers "$@"
+  '';
+
+  mouse-deals = pkgs.writeShellScriptBin "mouse-deals" ''
+    exec ${deal-hunter}/bin/deal-hunter mice "$@"
+  '';
+
+  mouse-deals-sweep = pkgs.writeShellScriptBin "mouse-deals-sweep" ''
+    exec ${deal-hunter-sweep}/bin/deal-hunter-sweep mice "$@"
+  '';
+
   sd-deals = pkgs.writeShellScriptBin "sd-deals" ''
     exec ${deal-hunter}/bin/deal-hunter sd_card "$@"
   '';
@@ -153,6 +187,10 @@ in
     nikon-deals-sweep
     parts-deals
     parts-deals-sweep
+    controller-deals
+    controller-deals-sweep
+    mouse-deals
+    mouse-deals-sweep
     sd-deals
     sd-deals-sweep
   ];

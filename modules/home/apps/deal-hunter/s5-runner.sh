@@ -26,10 +26,9 @@ if [ -f "$WEB" ]; then
   fi
 fi
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] tick=$TICK"
+PROFILES=(nikon parts controllers mice)
+PROFILE="${PROFILES[$((TICK % ${#PROFILES[@]}))]}"
 
-if [ $((TICK % 2)) -eq 0 ]; then
-  python3 "$ENGINE" nikon --free-only
-else
-  python3 "$ENGINE" parts --free-only
-fi
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] tick=$TICK profile=$PROFILE"
+
+python3 "$ENGINE" "$PROFILE" --free-only

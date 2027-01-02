@@ -1012,4 +1012,11 @@ PROFILE = HuntProfile(
     ntfy_tags="computer,moneybag",
     ntfy_priority=lambda _: "high",
     rank_score=lambda d: d.discount_pct + (12.0 if d.price_drop_eur > 0 else 0.0) + (6.0 if d.is_fixer_pick else 0.0),
+    ai_context=(
+        "Buyer flips DDR4/DDR5 SO-DIMM laptop RAM, 32/64GB DDR4 ECC RDIMM, NVMe SSDs (especially 2230 & enterprise PLP), "
+        "PCIe-slot 1L Mini PCs (M720q/M920q/P330), and broken business/gaming laptops with INTACT RAM & NVMe SSD. "
+        "INSTANT REJECT (confirmed=false, score 1-3): desktop UDIMM RAM (when targeting SO-DIMM), stripped laptops/minis "
+        "('ohne RAM/SSD'), soldered-RAM ultrabooks, loose spare parts (fans/mounts/PSUs/shells), water-damaged machines, "
+        "multi-option 'ab X €' bait menus, or listings already reserved/sold."
+    ),
 )

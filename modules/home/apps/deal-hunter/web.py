@@ -65,21 +65,26 @@ def rel_time(iso_str: str) -> str:
         return iso_str[:16]
 
 
-def query_deals(db_path: Path, window: str, plat: str, q: str) -> tuple[list[sqlite3.Row], dict[str, int]]:
+def query_deals(db_path: Path, window: str, plat: str, q: str) -> tuple[list[dict], dict[str, int]]:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(listings)").fetchall()}
+        has_ai = "ai_score" in cols and "ai_confirmed" in cols
+        valid_filter = "was_bargain=1 AND (ai_confirmed IS NULL OR ai_confirmed=1)" if has_ai else "was_bargain=1"
+
         now = datetime.now(timezone.utc)
         t24 = (now - timedelta(hours=24)).isoformat()
         t72 = (now - timedelta(hours=72)).isoformat()
         counts = {
-            "24h": conn.execute("SELECT COUNT(*) FROM listings WHERE was_bargain=1 AND first_seen>=?", (t24,)).fetchone()[0],
-            "72h": conn.execute("SELECT COUNT(*) FROM listings WHERE was_bargain=1 AND first_seen>=?", (t72,)).fetchone()[0],
-            "live": conn.execute("SELECT COUNT(*) FROM listings WHERE was_bargain=1 AND last_seen>=?", (t24,)).fetchone()[0],
-            "all": conn.execute("SELECT COUNT(*) FROM listings WHERE was_bargain=1").fetchone()[0],
+            "24h": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {valid_filter} AND first_seen>=?", (t24,)).fetchone()[0],
+            "72h": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {valid_filter} AND first_seen>=?", (t72,)).fetchone()[0],
+            "top": conn.execute("SELECT COUNT(*) FROM listings WHERE was_bargain=1 AND ai_confirmed=1 AND ai_score>=7").fetchone()[0] if has_ai else 0,
+            "live": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {valid_filter} AND last_seen>=?", (t24,)).fetchone()[0],
+            "all": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {valid_filter}").fetchone()[0],
         }
 
-        where = ["was_bargain = 1"]
+        where = [valid_filter]
         params: list[str] = []
         if window == "24h":
             where.append("first_seen >= ?")
@@ -87,6 +92,8 @@ def query_deals(db_path: Path, window: str, plat: str, q: str) -> tuple[list[sql
         elif window == "72h":
             where.append("first_seen >= ?")
             params.append(t72)
+        elif window == "top" and has_ai:
+            where.append("ai_confirmed = 1 AND ai_score >= 7")
         elif window == "live":
             where.append("last_seen >= ?")
             params.append(t24)
@@ -97,9 +104,15 @@ def query_deals(db_path: Path, window: str, plat: str, q: str) -> tuple[list[sql
             where.append("(title LIKE ? OR matched_category LIKE ?)")
             params.extend([f"%{q}%", f"%{q}%"])
 
-        order = "last_seen DESC" if window == "live" else "first_seen DESC"
+        if window == "top" and has_ai:
+            order = "ai_score DESC, first_seen DESC"
+        elif window == "live":
+            order = "last_seen DESC"
+        else:
+            order = "first_seen DESC"
+
         sql = f"SELECT * FROM listings WHERE {' AND '.join(where)} ORDER BY {order} LIMIT 250"
-        rows = conn.execute(sql, params).fetchall()
+        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
         return rows, counts
     finally:
         conn.close()
@@ -117,6 +130,7 @@ form{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
 input,select,button{background:#131418;color:#e6e6ea;border:1px solid #27282f;border-radius:6px;padding:5px 8px;font:inherit}
 button{background:#4c50bc;border-color:#4c50bc;color:#fff;cursor:pointer}
 .meta{color:#8c8f9a;font-size:12px}
+.reason{color:#b5b7c0;font-size:11px;margin-top:3px}
 table{width:100%;border-collapse:collapse;background:#131418;border:1px solid #27282f}
 th,td{padding:7px 8px;border-bottom:1px solid #1e1f25;text-align:left;vertical-align:top}
 th{color:#8c8f9a;font-size:11px;text-transform:uppercase;background:#18191e}
@@ -124,9 +138,20 @@ tr:hover td{background:#18191e}
 .p{white-space:nowrap;color:#4cd47d;font-weight:600}
 .drop{color:#e5b75f;font-size:11px}
 .tag{display:inline-block;padding:1px 6px;border-radius:4px;background:#18191e;border:1px solid #27282f;color:#b5b7c0;font-size:11px}
+.ai{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:600;white-space:nowrap}
+.ai-hi{background:rgba(59,179,106,0.18);border:1px solid #3bb36a;color:#4cd47d}
+.ai-mid{background:rgba(212,163,75,0.16);border:1px solid #d4a34b;color:#e5b75f}
+.ai-low{background:rgba(224,85,85,0.16);border:1px solid #e05555;color:#ea6969}
 pre{background:#131418;border:1px solid #27282f;padding:12px;overflow:auto;white-space:pre-wrap;font-size:12px}
 @media(max-width:720px){.hide-m{display:none}}
 """
+
+
+def render_ai_badge(score: int | None) -> str:
+    if score is None:
+        return "<span class=meta>—</span>"
+    cls = "ai-hi" if score >= 8 else ("ai-mid" if score >= 6 else "ai-low")
+    return f"<span class='ai {cls}'>★ {score}/10</span>"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -177,6 +202,7 @@ class Handler(BaseHTTPRequestHandler):
             win_defs = [
                 ("24h", f"New 24h ({counts['24h']})"),
                 ("72h", f"New 72h ({counts['72h']})"),
+                ("top", f"AI 7+ ({counts['top']})"),
                 ("live", f"Active 24h ({counts['live']})"),
                 ("all", f"All Deals ({counts['all']})"),
                 ("report", "Latest Report"),
@@ -192,7 +218,7 @@ class Handler(BaseHTTPRequestHandler):
                 txt = rep.read_text(encoding="utf-8", errors="ignore") if rep.is_file() else "No report yet."
                 body.append(f"<pre>{html.escape(txt)}</pre>")
             else:
-                plats = ["", "kleinanzeigen", "willhaben", "marktplaats", "2dehands", "vinted"]
+                plats = ["", "kleinanzeigen", "willhaben", "marktplaats", "2dehands", "vinted", "ebay", "amazon"]
                 opts = "".join(
                     f"<option value='{p}'{' selected' if p == plat else ''}>{p or 'All platforms'}</option>"
                     for p in plats
@@ -209,19 +235,22 @@ class Handler(BaseHTTPRequestHandler):
                 if not rows:
                     body.append("<p class=meta>No deals match this filter.</p>")
                 else:
-                    body.append("<table><tr><th>Price</th><th>Deal</th><th>Platform</th><th class=hide-m>Category</th><th>First / Seen</th></tr>")
+                    body.append("<table><tr><th>Price</th><th>AI</th><th>Deal</th><th>Platform</th><th class=hide-m>Category</th><th>First / Seen</th></tr>")
                     for r in rows:
-                        price = r["last_price_eur"] or 0.0
-                        low = r["lowest_price_eur"] or price
+                        price = r.get("last_price_eur") or 0.0
+                        low = r.get("lowest_price_eur") or price
                         p_html = f"€{price:.0f}"
                         if low < price - 0.5:
                             p_html += f"<div class=drop>min €{low:.0f}</div>"
+                        ai_reason = r.get("ai_reason") or ""
+                        reason_html = f"<div class=reason>{html.escape(ai_reason)}</div>" if ai_reason else ""
                         body.append(
                             "<tr>"
                             f"<td class=p>{p_html}</td>"
-                            f"<td><a href='{html.escape(r['url'])}' target=_blank rel=noopener>{html.escape(r['title'])}</a></td>"
+                            f"<td>{render_ai_badge(r.get('ai_score'))}</td>"
+                            f"<td><a href='{html.escape(r['url'])}' target=_blank rel=noopener>{html.escape(r['title'])}</a>{reason_html}</td>"
                             f"<td><span class=tag>{html.escape(r['platform'])}</span></td>"
-                            f"<td class=hide-m>{html.escape(r['matched_category'] or '')}</td>"
+                            f"<td class=hide-m>{html.escape(r.get('matched_category') or '')}</td>"
                             f"<td class=meta>{rel_time(r['first_seen'])}<br>seen {rel_time(r['last_seen'])}</td>"
                             "</tr>"
                         )
