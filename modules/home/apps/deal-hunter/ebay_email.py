@@ -75,6 +75,11 @@ AS_GO_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+AS_CARD_MARKER_RE = re.compile(
+    r"(?:Quantity:|Buy\s*It\s*Now:|Current\s*Bid:|Starting\s*Bid:|Shipping:|Total:|eBay\s+Site:|Location:)",
+    re.IGNORECASE,
+)
+
 REDIRECT_PARAM_KEYS = ("mpre", "url", "u", "target", "redirect", "dest", "destination", "href")
 
 PRICE_TOKEN_RE = re.compile(
@@ -86,19 +91,19 @@ PRICE_TOKEN_RE = re.compile(
 )
 
 AS_ITEM_PRICE_RE = re.compile(
-    r"(?:Buy\s*It\s*Now|Current\s*Bid|Starting\s*Bid|Winning\s*Bid|Bid|Price|Prezzo|Prix|Preis)\s*:\s*\|?\s*"
+    r"(?:Buy\s*It\s*Now|Current\s*Bid|Starting\s*Bid|Winning\s*Bid|Bid|Price|Prezzo|Prix|Preis)\s*:(?:\s*\|\s*|\s+)"
     r"((?:EUR|€|£|GBP|CHF|\$|USD|JPY|¥)\s*\d[\d.,\s]*|\d[\d.,]*\s*(?:EUR|€|£|GBP|CHF|\$|USD|JPY|¥))",
     re.IGNORECASE,
 )
 
 AS_SHIPPING_RE = re.compile(
-    r"Shipping\s*:\s*\|?\s*"
+    r"Shipping\s*:(?:\s*\|\s*|\s+)"
     r"((?:EUR|€|£|GBP|CHF|\$|USD|JPY|¥)\s*\d[\d.,\s]*|\d[\d.,]*\s*(?:EUR|€|£|GBP|CHF|\$|USD|JPY|¥)|Free|Kostenlos|Gratis)",
     re.IGNORECASE,
 )
 
 AS_TOTAL_RE = re.compile(
-    r"Total\s*:\s*\|?\s*"
+    r"Total\s*:(?:\s*\|\s*|\s+)"
     r"((?:EUR|€|£|GBP|CHF|\$|USD|JPY|¥)\s*\d[\d.,\s]*|\d[\d.,]*\s*(?:EUR|€|£|GBP|CHF|\$|USD|JPY|¥))",
     re.IGNORECASE,
 )
@@ -116,6 +121,7 @@ FREE_SHIP_RE = re.compile(
 
 SKIP_LINK_TEXT_RE = re.compile(
     r"^\s*(?:unsubscribe|abmelden|manage\s+alerts?|edit\s+search|view\s+(?:all|search|in\s+browser)|"
+    r"view\s*/\s*edit|click\s+here|change\s+time\s+zone|search|"
     r"settings|privacy|terms|help|support|contact|log\s*in|sign\s*in|automated\s*searches?)\s*$",
     re.IGNORECASE,
 )
@@ -251,15 +257,25 @@ def _extract_ebay_item(url: str) -> tuple[str, str, str] | None:
     return None
 
 
-def _count_listing_links(node: Any) -> int:
-    count = 0
+def _has_multiple_listings(node: Any) -> bool:
+    tokens: set[str] = set()
     for a in node.find_all("a", href=True):
         href = str(a.get("href") or "")
-        if "/g/?" in href or "/itm/" in href:
-            txt = a.get_text(" ", strip=True)
-            if len(txt) >= 6:
-                count += 1
-    return count
+        if "/g/?" not in href and "/itm/" not in href:
+            continue
+        txt = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
+        if len(txt) < 12 or SKIP_LINK_TEXT_RE.match(txt):
+            continue
+        tok = _extract_as_token_id(href)
+        if tok:
+            tokens.add(tok)
+        else:
+            m = EBAY_ITEM_URL_RE.search(href)
+            if m:
+                tokens.add(m.group(2) or m.group(3))
+        if len(tokens) > 1:
+            return True
+    return False
 
 
 def _find_as_card_text(anchor: Any) -> str:
@@ -269,10 +285,10 @@ def _find_as_card_text(anchor: Any) -> str:
         parent = getattr(cur, "parent", None)
         if parent is None or getattr(parent, "name", "") in ("body", "html", "[document]"):
             break
-        if _count_listing_links(parent) > 1:
-            break
         txt = re.sub(r"\s+", " ", parent.get_text(" | ", strip=True))
         if len(txt) > 1600:
+            break
+        if _has_multiple_listings(parent):
             break
         best = txt
         if ("Location:" in txt or "eBay Site:" in txt) and ("Total:" in txt or "Shipping:" in txt):
@@ -284,6 +300,8 @@ def _find_as_card_text(anchor: Any) -> str:
 def _parse_as_card(href: str, title: str, block: str) -> Listing | None:
     item_id = _extract_as_token_id(href)
     if not item_id:
+        return None
+    if not AS_CARD_MARKER_RE.search(block):
         return None
 
     p_val: float | None = None
@@ -371,16 +389,19 @@ def _extract_listings_from_html(html_body: str) -> dict[str, Listing]:
         href = str(a_tag.get("href") or "").strip()
         if not href.startswith(("http://", "https://")):
             continue
+        is_as = "/g/?" in href
+        if not is_as and "ebay." not in href and "itm" not in href:
+            continue
 
         title = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True))
         if not title:
             img = a_tag.find("img", alt=True)
             if img:
                 title = re.sub(r"\s+", " ", str(img.get("alt") or "").strip())
-        if not title or len(title) < 4 or SKIP_LINK_TEXT_RE.match(title):
+        if not title or len(title) < 10 or SKIP_LINK_TEXT_RE.match(title):
             continue
 
-        if AS_GO_URL_RE.match(html.unescape(href)):
+        if is_as and AS_GO_URL_RE.match(html.unescape(href)):
             block = _find_as_card_text(a_tag)
             candidate = _parse_as_card(href, title, block)
             if candidate is None:
