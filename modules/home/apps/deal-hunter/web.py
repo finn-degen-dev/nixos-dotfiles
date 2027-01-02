@@ -26,6 +26,18 @@ def discover_dbs() -> dict[str, Path]:
 
 
 def battery_info() -> str:
+    state_file = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "deal-hunter" / "battery.txt"
+    if state_file.is_file():
+        try:
+            parts = state_file.read_text(encoding="utf-8").strip().split("|")
+            cap = parts[0] if len(parts) > 0 else ""
+            st = parts[1] if len(parts) > 1 else ""
+            temp_raw = parts[2] if len(parts) > 2 else ""
+            temp_str = f" · {int(temp_raw) / 10:.1f}°C" if temp_raw.lstrip("-").isdigit() else ""
+            if cap:
+                return f"S5 Battery: {cap}% ({st}{temp_str})"
+        except OSError:
+            pass
     bat = Path("/sys/class/power_supply/battery")
     if not bat.is_dir():
         return ""
