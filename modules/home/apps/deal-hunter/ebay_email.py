@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""IMAP fetcher for eBay saved-search alert emails (e.g. AutomatedSearches.com)."""
+"""IMAP fetcher for eBay saved-search alert emails (AutomatedSearches.com + direct eBay links)."""
 from __future__ import annotations
 
 import email
 from email import policy
+import hashlib
 import html
 import imaplib
 import json
@@ -15,14 +16,12 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from bs4 import BeautifulSoup
-import httpx
 
 from common import Listing, STATE_DIR, clean_url, parse_price
 
 
 MAX_INITIAL_MESSAGES = 40
 MAX_MESSAGES_PER_SWEEP = 60
-MAX_REDIRECT_RESOLVES = 15
 
 UIDVALIDITY_RE = re.compile(r"UIDVALIDITY\s+(\d+)", re.IGNORECASE)
 
@@ -40,14 +39,39 @@ EBAY_DOMAIN_COUNTRY: dict[str, str] = {
     "ebay.com": "",
 }
 
+EBAY_SITE_NAME_TO_DOMAIN: dict[str, tuple[str, str]] = {
+    "germany": ("ebay.de", "DE"),
+    "deutschland": ("ebay.de", "DE"),
+    "france": ("ebay.fr", "FR"),
+    "italy": ("ebay.it", "IT"),
+    "italia": ("ebay.it", "IT"),
+    "netherlands": ("ebay.nl", "NL"),
+    "nederland": ("ebay.nl", "NL"),
+    "spain": ("ebay.es", "ES"),
+    "españa": ("ebay.es", "ES"),
+    "belgium": ("ebay.be", "BE"),
+    "belgium (fr)": ("ebay.be", "BE"),
+    "belgium (nl)": ("ebay.be", "BE"),
+    "austria": ("ebay.at", "AT"),
+    "österreich": ("ebay.at", "AT"),
+    "ireland": ("ebay.ie", "IE"),
+    "poland": ("ebay.pl", "PL"),
+    "uk": ("ebay.co.uk", "UK"),
+    "united kingdom": ("ebay.co.uk", "UK"),
+    "us": ("ebay.com", "US"),
+    "united states": ("ebay.com", "US"),
+    "canada": ("ebay.ca", "CA"),
+    "australia": ("ebay.com.au", "AU"),
+}
+
 EBAY_ITEM_URL_RE = re.compile(
     r"https?://(?:www\.|m\.)?(ebay\.(?:de|fr|it|nl|es|be|at|ie|pl|co\.uk|com))"
     r"(?:/itm/(?:[^/?#\"'<>]+/)?(\d{9,14})|[/?][^\"'\s<>]*?[?&](?:item|itm)=(\d{9,14}))",
     re.IGNORECASE,
 )
 
-EBAY_REDIRECT_HOST_RE = re.compile(
-    r"(?:^|\.)(?:rover\.ebay\.\w+|ebay\.us|automatedsearches\.com|trk\.|click\.|links\.)",
+AS_GO_URL_RE = re.compile(
+    r"^https?://(?:www\.)?automatedsearches\.com/g/\?(.+)$",
     re.IGNORECASE,
 )
 
@@ -61,15 +85,32 @@ PRICE_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 
-FREE_SHIP_RE = re.compile(
-    r"(?:free\s+shipping|kostenloser?\s+versand|versand\s+kostenlos|gratis\s+versand|"
-    r"livraison\s+gratuite|spedizione\s+gratuita|gratis\s+verzending|env[ií]o\s+gratis)",
+AS_ITEM_PRICE_RE = re.compile(
+    r"(?:Buy\s*It\s*Now|Current\s*Bid|Starting\s*Bid|Winning\s*Bid|Bid|Price|Prezzo|Prix|Preis)\s*:\s*\|?\s*"
+    r"((?:EUR|€|£|GBP|CHF|\$|USD|JPY|¥)\s*\d[\d.,\s]*|\d[\d.,]*\s*(?:EUR|€|£|GBP|CHF|\$|USD|JPY|¥))",
     re.IGNORECASE,
 )
 
-SHIPPING_COST_RE = re.compile(
-    r"(?:\+\s*|(?:versand|shipping|livraison|spedizione|verzending|env[ií]o|porto)[^\d€£$]{0,20})"
-    r"((?:EUR|€|£|GBP|CHF|\$|USD)\s*\d{1,3}(?:[.,]\d{1,2})?|\d{1,3}(?:[.,]\d{1,2})?\s*(?:EUR|€|£|GBP|CHF|\$|USD))",
+AS_SHIPPING_RE = re.compile(
+    r"Shipping\s*:\s*\|?\s*"
+    r"((?:EUR|€|£|GBP|CHF|\$|USD|JPY|¥)\s*\d[\d.,\s]*|\d[\d.,]*\s*(?:EUR|€|£|GBP|CHF|\$|USD|JPY|¥)|Free|Kostenlos|Gratis)",
+    re.IGNORECASE,
+)
+
+AS_TOTAL_RE = re.compile(
+    r"Total\s*:\s*\|?\s*"
+    r"((?:EUR|€|£|GBP|CHF|\$|USD|JPY|¥)\s*\d[\d.,\s]*|\d[\d.,]*\s*(?:EUR|€|£|GBP|CHF|\$|USD|JPY|¥))",
+    re.IGNORECASE,
+)
+
+AS_SITE_RE = re.compile(r"eBay\s+Site\s*:\s*([^|\r\n]+)", re.IGNORECASE)
+AS_CONDITION_RE = re.compile(r"Condition\s*:\s*([^|\r\n]+)", re.IGNORECASE)
+AS_LOCATION_RE = re.compile(r"Location\s*:\s*([^|\r\n]+)", re.IGNORECASE)
+LOC_CC_SUFFIX_RE = re.compile(r",\s*([A-Z]{2})\s*$")
+
+FREE_SHIP_RE = re.compile(
+    r"(?:free\s+shipping|kostenloser?\s+versand|versand\s+kostenlos|gratis\s+versand|"
+    r"livraison\s+gratuite|spedizione\s+gratuita|gratis\s+verzending|env[ií]o\s+gratis)",
     re.IGNORECASE,
 )
 
@@ -169,6 +210,19 @@ def _save_cursor(profile_name: str, uidvalidity: str, last_uid: int) -> None:
     os.replace(tmp, path)
 
 
+def _extract_as_token_id(href: str) -> str | None:
+    """Extract a stable item ID from AutomatedSearches /g/?a!b!<item_tok>!... redirect URLs."""
+    m = AS_GO_URL_RE.match(html.unescape(href.strip()))
+    if not m:
+        return None
+    query = m.group(1).strip()
+    parts = [p for p in query.split("!") if p]
+    if len(parts) >= 3 and re.match(r"^[A-Za-z0-9_-]{4,20}$", parts[2]):
+        return f"as_{parts[2]}"
+    digest = hashlib.sha1(query.encode("utf-8", "ignore")).hexdigest()[:14]
+    return f"as_{digest}"
+
+
 def _extract_ebay_item(url: str) -> tuple[str, str, str] | None:
     """Return (item_id, canonical_url, domain) if url resolves directly to an eBay item."""
     if not url:
@@ -197,86 +251,119 @@ def _extract_ebay_item(url: str) -> tuple[str, str, str] | None:
     return None
 
 
-def _is_candidate_redirect(url: str) -> bool:
-    try:
-        host = (urlparse(url).hostname or "").lower()
-    except Exception:
-        return False
-    return bool(host and EBAY_REDIRECT_HOST_RE.search(host))
+def _count_listing_links(node: Any) -> int:
+    count = 0
+    for a in node.find_all("a", href=True):
+        href = str(a.get("href") or "")
+        if "/g/?" in href or "/itm/" in href:
+            txt = a.get_text(" ", strip=True)
+            if len(txt) >= 6:
+                count += 1
+    return count
 
 
-def _resolve_redirect_once(client: httpx.Client, url: str) -> str:
-    cur = url
-    for _ in range(3):
-        hit = _extract_ebay_item(cur)
-        if hit:
-            return cur
-        try:
-            resp = client.head(cur, follow_redirects=False, timeout=5.0)
-            loc = resp.headers.get("location") or ""
-            if not loc and resp.status_code in (405, 403, 400):
-                resp = client.get(cur, follow_redirects=False, timeout=5.0)
-                loc = resp.headers.get("location") or ""
-            if not loc:
-                break
-            if loc.startswith("/"):
-                parsed = urlparse(cur)
-                loc = f"{parsed.scheme}://{parsed.netloc}{loc}"
-            cur = loc
-        except Exception:
-            break
-    return cur
-
-
-def _extract_price_and_shipping(text: str) -> tuple[float | None, str, str, float | None]:
-    p_val: float | None = None
-    cur = "EUR"
-    raw_p = ""
-
-    m_price = PRICE_TOKEN_RE.search(text)
-    if m_price:
-        raw_p = m_price.group(0).strip()
-        p_val, cur = parse_price(raw_p)
-
-    ship_val: float | None = None
-    if FREE_SHIP_RE.search(text):
-        ship_val = 0.0
-    else:
-        m_ship = SHIPPING_COST_RE.search(text)
-        if m_ship:
-            ship_raw = m_ship.group(1).strip()
-            if ship_raw != raw_p:
-                s_val, s_cur = parse_price(ship_raw)
-                if s_val is not None and s_cur == cur:
-                    ship_val = s_val
-
-    return p_val, cur, raw_p, ship_val
-
-
-def _clean_context_text(node: Any, anchor: Any) -> str:
+def _find_as_card_text(anchor: Any) -> str:
     cur = anchor
-    best = anchor.get_text(" ", strip=True)
-    for _ in range(4):
+    best = re.sub(r"\s+", " ", anchor.get_text(" | ", strip=True))
+    for _ in range(5):
         parent = getattr(cur, "parent", None)
         if parent is None or getattr(parent, "name", "") in ("body", "html", "[document]"):
             break
-        txt = re.sub(r"\s+", " ", parent.get_text(" ", strip=True))
-        if len(txt) > 900:
+        if _count_listing_links(parent) > 1:
             break
-        if len(PRICE_TOKEN_RE.findall(txt)) > 2:
+        txt = re.sub(r"\s+", " ", parent.get_text(" | ", strip=True))
+        if len(txt) > 1600:
             break
         best = txt
-        if PRICE_TOKEN_RE.search(txt):
+        if ("Location:" in txt or "eBay Site:" in txt) and ("Total:" in txt or "Shipping:" in txt):
             break
         cur = parent
     return best
 
 
-def _extract_listings_from_html(
-    html_body: str,
-    resolve_client: httpx.Client,
-    resolve_budget: list[int],
-) -> dict[str, Listing]:
+def _parse_as_card(href: str, title: str, block: str) -> Listing | None:
+    item_id = _extract_as_token_id(href)
+    if not item_id:
+        return None
+
+    p_val: float | None = None
+    cur = "EUR"
+    raw_p = ""
+    ship_val: float | None = None
+
+    m_price = AS_ITEM_PRICE_RE.search(block)
+    if m_price:
+        raw_p = m_price.group(1).strip()
+        p_val, cur = parse_price(raw_p)
+
+    m_ship = AS_SHIPPING_RE.search(block)
+    if m_ship:
+        ship_raw = m_ship.group(1).strip()
+        if ship_raw.lower() in ("free", "kostenlos", "gratis"):
+            ship_val = 0.0
+        else:
+            s_val, s_cur = parse_price(ship_raw)
+            if s_val is not None and s_cur == cur:
+                ship_val = s_val
+
+    if p_val is None:
+        m_total = AS_TOTAL_RE.search(block)
+        if m_total:
+            raw_p = m_total.group(1).strip()
+            p_val, cur = parse_price(raw_p)
+            if ship_val is None:
+                ship_val = 0.0
+        else:
+            m_any = PRICE_TOKEN_RE.search(block)
+            if m_any:
+                raw_p = m_any.group(0).strip()
+                p_val, cur = parse_price(raw_p)
+
+    domain = ""
+    country = ""
+    m_site = AS_SITE_RE.search(block)
+    if m_site:
+        site_name = m_site.group(1).strip().lower()
+        for key, (dom, cc) in EBAY_SITE_NAME_TO_DOMAIN.items():
+            if site_name == key or site_name.startswith(key):
+                domain, country = dom, cc
+                break
+
+    loc_raw = ""
+    m_loc = AS_LOCATION_RE.search(block)
+    if m_loc:
+        loc_raw = m_loc.group(1).strip()
+        m_cc = LOC_CC_SUFFIX_RE.search(loc_raw)
+        if m_cc:
+            country = m_cc.group(1).upper()
+
+    location = " | ".join(x for x in (domain, loc_raw) if x) or domain or country
+
+    desc_parts: list[str] = []
+    m_cond = AS_CONDITION_RE.search(block)
+    if m_cond:
+        desc_parts.append(f"Condition: {m_cond.group(1).strip()}")
+    if re.search(r"\bBest\s+Offer\b", block, re.IGNORECASE):
+        desc_parts.append("Best Offer")
+    if re.search(r"\b(?:Current\s+Bid|Starting\s+Bid|Bids?)\b", block, re.IGNORECASE):
+        desc_parts.append("[AUCTION]")
+
+    return Listing(
+        platform="ebay",
+        listing_id=item_id,
+        title=title[:220],
+        price_eur=p_val,
+        shipping_eur=ship_val,
+        url=html.unescape(href.strip()),
+        location=location,
+        country=country,
+        description=" | ".join(desc_parts)[:360],
+        currency=cur,
+        raw_price=raw_p,
+    )
+
+
+def _extract_listings_from_html(html_body: str) -> dict[str, Listing]:
     soup = BeautifulSoup(html_body, "html.parser")
     found: dict[str, Listing] = {}
 
@@ -290,70 +377,61 @@ def _extract_listings_from_html(
             img = a_tag.find("img", alt=True)
             if img:
                 title = re.sub(r"\s+", " ", str(img.get("alt") or "").strip())
-        if SKIP_LINK_TEXT_RE.match(title):
+        if not title or len(title) < 4 or SKIP_LINK_TEXT_RE.match(title):
             continue
 
-        resolved = _extract_ebay_item(href)
-        if resolved is None and _is_candidate_redirect(href) and len(title) >= 8 and resolve_budget[0] > 0:
-            resolve_budget[0] -= 1
-            final_url = _resolve_redirect_once(resolve_client, href)
-            resolved = _extract_ebay_item(final_url)
-
-        if resolved is None:
-            continue
-
-        item_id, canonical_url, domain = resolved
-        context = _clean_context_text(soup, a_tag)
-        p_val, cur, raw_p, ship_val = _extract_price_and_shipping(context)
-        country = EBAY_DOMAIN_COUNTRY.get(domain, "")
-        location = domain
-
-        if not title or len(title) < 4:
-            continue
+        if AS_GO_URL_RE.match(html.unescape(href)):
+            block = _find_as_card_text(a_tag)
+            candidate = _parse_as_card(href, title, block)
+            if candidate is None:
+                continue
+            item_id = candidate.listing_id
+        else:
+            resolved = _extract_ebay_item(href)
+            if resolved is None:
+                continue
+            item_id, canonical_url, domain = resolved
+            block = _find_as_card_text(a_tag)
+            p_val: float | None = None
+            cur = "EUR"
+            raw_p = ""
+            m_price = PRICE_TOKEN_RE.search(block)
+            if m_price:
+                raw_p = m_price.group(0).strip()
+                p_val, cur = parse_price(raw_p)
+            ship_val = 0.0 if FREE_SHIP_RE.search(block) else None
+            candidate = Listing(
+                platform="ebay",
+                listing_id=item_id,
+                title=title[:220],
+                price_eur=p_val,
+                shipping_eur=ship_val,
+                url=canonical_url,
+                location=domain,
+                country=EBAY_DOMAIN_COUNTRY.get(domain, ""),
+                description=block[:360],
+                currency=cur,
+                raw_price=raw_p,
+            )
 
         prev = found.get(item_id)
-        candidate = Listing(
-            platform="ebay",
-            listing_id=item_id,
-            title=title[:220],
-            price_eur=p_val,
-            shipping_eur=ship_val,
-            url=canonical_url,
-            location=location,
-            country=country,
-            description=context[:360],
-            currency=cur,
-            raw_price=raw_p,
-        )
         if prev is None:
             found[item_id] = candidate
         else:
-            prev_score = (1 if prev.price_eur is not None else 0) + min(1, len(prev.title) / 80.0)
-            cand_score = (1 if candidate.price_eur is not None else 0) + min(1, len(candidate.title) / 80.0)
+            prev_score = (1 if prev.price_eur is not None else 0) + (0.5 if prev.shipping_eur is not None else 0) + min(1.0, len(prev.title) / 80.0)
+            cand_score = (1 if candidate.price_eur is not None else 0) + (0.5 if candidate.shipping_eur is not None else 0) + min(1.0, len(candidate.title) / 80.0)
             if cand_score > prev_score:
                 found[item_id] = candidate
 
     return found
 
 
-def _extract_listings_from_text(
-    text_body: str,
-    resolve_client: httpx.Client,
-    resolve_budget: list[int],
-) -> dict[str, Listing]:
+def _extract_listings_from_text(text_body: str) -> dict[str, Listing]:
     found: dict[str, Listing] = {}
     lines = text_body.splitlines()
     for idx, line in enumerate(lines):
         for raw_url in PLAIN_URL_RE.findall(line):
-            resolved = _extract_ebay_item(raw_url)
-            if resolved is None and _is_candidate_redirect(raw_url) and resolve_budget[0] > 0:
-                resolve_budget[0] -= 1
-                resolved = _extract_ebay_item(_resolve_redirect_once(resolve_client, raw_url))
-            if resolved is None:
-                continue
-
-            item_id, canonical_url, domain = resolved
-            window = "\n".join(lines[max(0, idx - 3):min(len(lines), idx + 2)])
+            window = " | ".join(lines[max(0, idx - 3):min(len(lines), idx + 5)])
             title = ""
             for cand_line in reversed(lines[max(0, idx - 3):idx + 1]):
                 stripped = PLAIN_URL_RE.sub("", cand_line).strip(" -*•|")
@@ -363,7 +441,24 @@ def _extract_listings_from_text(
             if not title:
                 continue
 
-            p_val, cur, raw_p, ship_val = _extract_price_and_shipping(window)
+            if AS_GO_URL_RE.match(html.unescape(raw_url)):
+                item = _parse_as_card(raw_url, title, window)
+                if item and item.listing_id not in found:
+                    found[item.listing_id] = item
+                continue
+
+            resolved = _extract_ebay_item(raw_url)
+            if resolved is None:
+                continue
+            item_id, canonical_url, domain = resolved
+            p_val: float | None = None
+            cur = "EUR"
+            raw_p = ""
+            m_price = PRICE_TOKEN_RE.search(window)
+            if m_price:
+                raw_p = m_price.group(0).strip()
+                p_val, cur = parse_price(raw_p)
+            ship_val = 0.0 if FREE_SHIP_RE.search(window) else None
             if item_id not in found:
                 found[item_id] = Listing(
                     platform="ebay",
@@ -430,7 +525,6 @@ def fetch_ebay_email(
     results_by_id: dict[str, Listing] = {}
     scanned_msgs = 0
     matched_msgs = 0
-    resolve_budget = [MAX_REDIRECT_RESOLVES]
 
     try:
         with imaplib.IMAP4_SSL(cfg["host"], 993, timeout=20) as imap:
@@ -475,50 +569,46 @@ def fetch_ebay_email(
 
             new_max_uid = last_uid
             sender_filter = cfg["sender"]
-            headers = {
-                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
-            }
 
-            with httpx.Client(headers=headers, timeout=6.0) as resolve_client:
-                for uid in uids:
-                    typ, msg_data = imap.uid("FETCH", str(uid), "(BODY.PEEK[])")
-                    if typ != "OK" or not msg_data:
+            for uid in uids:
+                typ, msg_data = imap.uid("FETCH", str(uid), "(BODY.PEEK[])")
+                if typ != "OK" or not msg_data:
+                    break
+                raw_bytes = None
+                for part in msg_data:
+                    if isinstance(part, tuple) and isinstance(part[1], (bytes, bytearray)):
+                        raw_bytes = bytes(part[1])
                         break
-                    raw_bytes = None
-                    for part in msg_data:
-                        if isinstance(part, tuple) and isinstance(part[1], (bytes, bytearray)):
-                            raw_bytes = bytes(part[1])
-                            break
-                    if not raw_bytes:
-                        new_max_uid = max(new_max_uid, uid)
-                        continue
-
-                    scanned_msgs += 1
-                    msg = email.message_from_bytes(raw_bytes, policy=policy.default)
-                    from_hdr = str(msg.get("From") or "").lower()
-                    if sender_filter and sender_filter not in from_hdr:
-                        new_max_uid = max(new_max_uid, uid)
-                        continue
-
-                    matched_msgs += 1
-                    html_parts, text_parts = _extract_message_bodies(msg)
-                    extracted: dict[str, Listing] = {}
-                    for h in html_parts:
-                        extracted.update(_extract_listings_from_html(h, resolve_client, resolve_budget))
-                    if not extracted:
-                        for t in text_parts:
-                            extracted.update(_extract_listings_from_text(t, resolve_client, resolve_budget))
-
-                    if debug:
-                        subj = str(msg.get("Subject") or "")[:60]
-                        print(
-                            f"[ebay_email] uid={uid} subj={subj!r} -> {len(extracted)} item(s)",
-                            file=sys.stderr,
-                        )
-
-                    for iid, listing in extracted.items():
-                        results_by_id[iid] = listing
+                if not raw_bytes:
                     new_max_uid = max(new_max_uid, uid)
+                    continue
+
+                scanned_msgs += 1
+                msg = email.message_from_bytes(raw_bytes, policy=policy.default)
+                from_hdr = str(msg.get("From") or "").lower()
+                if sender_filter and sender_filter not in from_hdr:
+                    new_max_uid = max(new_max_uid, uid)
+                    continue
+
+                matched_msgs += 1
+                html_parts, text_parts = _extract_message_bodies(msg)
+                extracted: dict[str, Listing] = {}
+                for h in html_parts:
+                    extracted.update(_extract_listings_from_html(h))
+                if not extracted:
+                    for t in text_parts:
+                        extracted.update(_extract_listings_from_text(t))
+
+                if debug:
+                    subj = str(msg.get("Subject") or "")[:60]
+                    print(
+                        f"[ebay_email] uid={uid} subj={subj!r} -> {len(extracted)} item(s)",
+                        file=sys.stderr,
+                    )
+
+                for iid, listing in extracted.items():
+                    results_by_id[iid] = listing
+                new_max_uid = max(new_max_uid, uid)
 
             if new_max_uid > last_uid or cursor.get("uidvalidity") != uidvalidity:
                 _save_cursor(profile_name, uidvalidity, new_max_uid)
