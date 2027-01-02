@@ -5,24 +5,93 @@ from __future__ import annotations
 import argparse
 import html
 import os
+import re
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
 XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+
+
+def _read_s5_profiles() -> list[str]:
+    runner = SCRIPT_DIR / "s5-runner.sh"
+    if not runner.is_file():
+        return []
+    try:
+        text = runner.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r"^\s*PROFILES=\(([^)]+)\)", text, re.MULTILINE)
+        if m:
+            return [tok.strip().strip('"').strip("'") for tok in m.group(1).split() if tok.strip()]
+    except OSError:
+        pass
+    return []
+
+
+def _load_profile_dir_maps() -> tuple[dict[str, str], dict[str, str]]:
+    name_to_dir: dict[str, str] = {}
+    dir_to_name: dict[str, str] = {}
+    try:
+        from profiles import discover_profiles
+
+        for name, prof in discover_profiles().items():
+            name_to_dir[name] = prof.data_dir_name
+            dir_to_name[prof.data_dir_name] = name
+    except Exception:
+        pass
+    return name_to_dir, dir_to_name
 
 
 def discover_dbs() -> dict[str, Path]:
     dbs: dict[str, Path] = {}
+    name_to_dir, dir_to_name = _load_profile_dir_maps()
+
+    # Always expose active S5 profiles in order, even before their first sweep creates seen.db
+    for name in _read_s5_profiles():
+        subdir = name_to_dir.get(name, f"{name}-deals")
+        dbs[name] = XDG_DATA / subdir / "seen.db"
+
     if XDG_DATA.is_dir():
         for d in sorted(XDG_DATA.iterdir()):
             db = d / "seen.db"
             if d.is_dir() and db.is_file():
-                name = d.name.removesuffix("-deals")
-                dbs[name] = db
+                name = dir_to_name.get(d.name, d.name.removesuffix("-deals"))
+                dbs.setdefault(name, db)
     return dbs
+
+
+def has_gemini_key() -> bool:
+    for var in ("GEMINI_API_KEY", "GEMINI_API_KEYS"):
+        if os.environ.get(var, "").strip():
+            return True
+    keys_file = os.environ.get("DEAL_HUNTER_GEMINI_KEYS_FILE", "").strip()
+    if keys_file and Path(keys_file).is_file() and Path(keys_file).stat().st_size > 0:
+        return True
+    for p in (
+        XDG_CONFIG / "omniroute" / "sops.env",
+        XDG_CONFIG / "deal-hunter" / "sops.env",
+        XDG_CONFIG / "deal-hunter.env",
+        XDG_CONFIG / "nikon-deals.env",
+    ):
+        if not p.is_file():
+            continue
+        try:
+            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                if k.strip().upper() in ("GEMINI_API_KEY", "GEMINI_API_KEYS", "GOOGLE_API_KEY", "GOOGLE_API_KEYS") and v.strip():
+                    return True
+        except OSError:
+            pass
+    return False
 
 
 def battery_info() -> str:
@@ -126,6 +195,7 @@ a{color:#7da6ff;text-decoration:none} a:hover{text-decoration:underline}
 .tabs{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .pill{padding:4px 10px;border-radius:6px;background:#18191e;border:1px solid #27282f;color:#c8cacf}
 .pill.on{background:#4c50bc;border-color:#5b5fce;color:#fff;font-weight:600}
+.pill.pending{opacity:0.65}
 form{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
 input,select,button{background:#131418;color:#e6e6ea;border:1px solid #27282f;border-radius:6px;padding:5px 8px;font:inherit}
 button{background:#4c50bc;border-color:#4c50bc;color:#fff;cursor:pointer}
@@ -181,6 +251,7 @@ class Handler(BaseHTTPRequestHandler):
         body: list[str] = [f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Deal Hunter</title><style>{CSS}</style>"]
 
         bat = battery_info()
+        ai_note = "Gemini: ON" if has_gemini_key() else "Gemini: no key"
         rep_note = ""
         if prof in dbs:
             rep = dbs[prof].parent / "latest-report.md"
@@ -189,14 +260,18 @@ class Handler(BaseHTTPRequestHandler):
                 rep_note = f"Last sweep: {ago}m ago"
 
         prof_tabs = "".join(
-            f"<a class='pill{' on' if name == prof else ''}' href='{link(p=name, plat='', q='')}'>{html.escape(name)}</a>"
-            for name in dbs
+            f"<a class='pill{' on' if name == prof else ''}{'' if db_p.is_file() else ' pending'}' href='{link(p=name, plat='', q='')}'>{html.escape(name)}</a>"
+            for name, db_p in dbs.items()
         )
-        info_bits = " · ".join(x for x in (rep_note, bat) if x)
+        info_bits = " · ".join(x for x in (rep_note, ai_note, bat) if x)
         body.append(f"<div class=top><div class=tabs><b>Deal Hunter</b>{prof_tabs}</div><div class=meta>{html.escape(info_bits)}</div></div>")
 
         if prof not in dbs:
-            body.append("<p class=meta>No seen.db databases found yet.</p>")
+            body.append("<p class=meta>No deal-hunter profiles found yet.</p>")
+        elif not dbs[prof].is_file():
+            body.append(
+                f"<p class=meta>Profile <b>{html.escape(prof)}</b> is configured and queued — waiting for its first sweep on the S5 (runs automatically on the next 5-minute tick).</p>"
+            )
         else:
             rows, counts = query_deals(dbs[prof], window, plat, q)
             win_defs = [
