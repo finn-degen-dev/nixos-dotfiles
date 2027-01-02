@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Tiny zero-dependency web UI for deal-hunter SQLite DBs (~0% CPU idle)."""
+from __future__ import annotations
+
+import argparse
+import html
+import os
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlparse
+
+XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+
+
+def discover_dbs() -> dict[str, Path]:
+    dbs: dict[str, Path] = {}
+    if XDG_DATA.is_dir():
+        for d in sorted(XDG_DATA.iterdir()):
+            db = d / "seen.db"
+            if d.is_dir() and db.is_file():
+                name = d.name.removesuffix("-deals")
+                dbs[name] = db
+    return dbs
+
+
+def battery_info() -> str:
+    bat = Path("/sys/class/power_supply/battery")
+    if not bat.is_dir():
+        return ""
+    try:
+        cap = (bat / "capacity").read_text().strip()
+        st = (bat / "status").read_text().strip()
+        return f"S5 Battery: {cap}% ({st})"
+    except OSError:
+        return ""
+
+
+def rel_time(iso_str: str) -> str:
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        mins = max(0, int((datetime.now(timezone.utc) - dt).total_seconds() // 60))
+        if mins < 60:
+            return f"{mins}m ago"
+        hrs = mins // 60
+        if hrs < 48:
+            return f"{hrs}h ago"
+        return f"{hrs // 24}d ago"
+    except Exception:
+        return iso_str[:16]
+
+
+def query_deals(db_path: Path, window: str, plat: str, q: str) -> tuple[list[sqlite3.Row], dict[str, int]]:
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        now = datetime.now(timezone.utc)
+        t24 = (now - timedelta(hours=24)).isoformat()
+        t72 = (now - timedelta(hours=72)).isoformat()
+        counts = {
+            "24h": conn.execute("SELECT COUNT(*) FROM listings WHERE was_bargain=1 AND first_seen>=?", (t24,)).fetchone()[0],
+            "72h": conn.execute("SELECT COUNT(*) FROM listings WHERE was_bargain=1 AND first_seen>=?", (t72,)).fetchone()[0],
+            "live": conn.execute("SELECT COUNT(*) FROM listings WHERE was_bargain=1 AND last_seen>=?", (t24,)).fetchone()[0],
+            "all": conn.execute("SELECT COUNT(*) FROM listings WHERE was_bargain=1").fetchone()[0],
+        }
+
+        where = ["was_bargain = 1"]
+        params: list[str] = []
+        if window == "24h":
+            where.append("first_seen >= ?")
+            params.append(t24)
+        elif window == "72h":
+            where.append("first_seen >= ?")
+            params.append(t72)
+        elif window == "live":
+            where.append("last_seen >= ?")
+            params.append(t24)
+        if plat:
+            where.append("platform = ?")
+            params.append(plat)
+        if q:
+            where.append("(title LIKE ? OR matched_category LIKE ?)")
+            params.extend([f"%{q}%", f"%{q}%"])
+
+        order = "last_seen DESC" if window == "live" else "first_seen DESC"
+        sql = f"SELECT * FROM listings WHERE {' AND '.join(where)} ORDER BY {order} LIMIT 250"
+        rows = conn.execute(sql, params).fetchall()
+        return rows, counts
+    finally:
+        conn.close()
+
+
+CSS = """
+*{box-sizing:border-box}
+body{margin:0;padding:14px;background:#0d0e11;color:#e6e6ea;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}
+a{color:#7da6ff;text-decoration:none} a:hover{text-decoration:underline}
+.top{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.pill{padding:4px 10px;border-radius:6px;background:#18191e;border:1px solid #27282f;color:#c8cacf}
+.pill.on{background:#4c50bc;border-color:#5b5fce;color:#fff;font-weight:600}
+form{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+input,select,button{background:#131418;color:#e6e6ea;border:1px solid #27282f;border-radius:6px;padding:5px 8px;font:inherit}
+button{background:#4c50bc;border-color:#4c50bc;color:#fff;cursor:pointer}
+.meta{color:#8c8f9a;font-size:12px}
+table{width:100%;border-collapse:collapse;background:#131418;border:1px solid #27282f}
+th,td{padding:7px 8px;border-bottom:1px solid #1e1f25;text-align:left;vertical-align:top}
+th{color:#8c8f9a;font-size:11px;text-transform:uppercase;background:#18191e}
+tr:hover td{background:#18191e}
+.p{white-space:nowrap;color:#4cd47d;font-weight:600}
+.drop{color:#e5b75f;font-size:11px}
+.tag{display:inline-block;padding:1px 6px;border-radius:4px;background:#18191e;border:1px solid #27282f;color:#b5b7c0;font-size:11px}
+pre{background:#131418;border:1px solid #27282f;padding:12px;overflow:auto;white-space:pre-wrap;font-size:12px}
+@media(max-width:720px){.hide-m{display:none}}
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args: object) -> None:
+        return  # Keep stdout/disk completely quiet
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path != "/":
+            self.send_error(404)
+            return
+
+        dbs = discover_dbs()
+        qs = parse_qs(parsed.query)
+        prof = qs.get("p", [next(iter(dbs), "")])[0]
+        if prof not in dbs and dbs:
+            prof = next(iter(dbs))
+        window = qs.get("w", ["24h"])[0]
+        plat = qs.get("plat", [""])[0]
+        q = qs.get("q", [""])[0].strip()
+
+        def link(**kw: str) -> str:
+            base = {"p": prof, "w": window, "plat": plat, "q": q}
+            base.update(kw)
+            return "/?" + urlencode({k: v for k, v in base.items() if v})
+
+        body: list[str] = [f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Deal Hunter</title><style>{CSS}</style>"]
+
+        bat = battery_info()
+        rep_note = ""
+        if prof in dbs:
+            rep = dbs[prof].parent / "latest-report.md"
+            if rep.is_file():
+                ago = max(0, int((datetime.now().timestamp() - rep.stat().st_mtime) // 60))
+                rep_note = f"Last sweep: {ago}m ago"
+
+        prof_tabs = "".join(
+            f"<a class='pill{' on' if name == prof else ''}' href='{link(p=name, plat='', q='')}'>{html.escape(name)}</a>"
+            for name in dbs
+        )
+        info_bits = " · ".join(x for x in (rep_note, bat) if x)
+        body.append(f"<div class=top><div class=tabs><b>Deal Hunter</b>{prof_tabs}</div><div class=meta>{html.escape(info_bits)}</div></div>")
+
+        if prof not in dbs:
+            body.append("<p class=meta>No seen.db databases found yet.</p>")
+        else:
+            rows, counts = query_deals(dbs[prof], window, plat, q)
+            win_defs = [
+                ("24h", f"New 24h ({counts['24h']})"),
+                ("72h", f"New 72h ({counts['72h']})"),
+                ("live", f"Active 24h ({counts['live']})"),
+                ("all", f"All Deals ({counts['all']})"),
+                ("report", "Latest Report"),
+            ]
+            win_tabs = "".join(
+                f"<a class='pill{' on' if wk == window else ''}' href='{link(w=wk)}'>{html.escape(lbl)}</a>"
+                for wk, lbl in win_defs
+            )
+            body.append(f"<div class=tabs>{win_tabs}</div>")
+
+            if window == "report":
+                rep = dbs[prof].parent / "latest-report.md"
+                txt = rep.read_text(encoding="utf-8", errors="ignore") if rep.is_file() else "No report yet."
+                body.append(f"<pre>{html.escape(txt)}</pre>")
+            else:
+                plats = ["", "kleinanzeigen", "willhaben", "marktplaats", "2dehands", "vinted"]
+                opts = "".join(
+                    f"<option value='{p}'{' selected' if p == plat else ''}>{p or 'All platforms'}</option>"
+                    for p in plats
+                )
+                body.append(
+                    f"<form method=get>"
+                    f"<input type=hidden name=p value='{html.escape(prof)}'>"
+                    f"<input type=hidden name=w value='{html.escape(window)}'>"
+                    f"<select name=plat>{opts}</select>"
+                    f"<input name=q value='{html.escape(q)}' placeholder='Filter title/category…'>"
+                    f"<button type=submit>Filter</button>"
+                    f"</form>"
+                )
+                if not rows:
+                    body.append("<p class=meta>No deals match this filter.</p>")
+                else:
+                    body.append("<table><tr><th>Price</th><th>Deal</th><th>Platform</th><th class=hide-m>Category</th><th>First / Seen</th></tr>")
+                    for r in rows:
+                        price = r["last_price_eur"] or 0.0
+                        low = r["lowest_price_eur"] or price
+                        p_html = f"€{price:.0f}"
+                        if low < price - 0.5:
+                            p_html += f"<div class=drop>min €{low:.0f}</div>"
+                        body.append(
+                            "<tr>"
+                            f"<td class=p>{p_html}</td>"
+                            f"<td><a href='{html.escape(r['url'])}' target=_blank rel=noopener>{html.escape(r['title'])}</a></td>"
+                            f"<td><span class=tag>{html.escape(r['platform'])}</span></td>"
+                            f"<td class=hide-m>{html.escape(r['matched_category'] or '')}</td>"
+                            f"<td class=meta>{rel_time(r['first_seen'])}<br>seen {rel_time(r['last_seen'])}</td>"
+                            "</tr>"
+                        )
+                    body.append("</table>")
+
+        payload = "".join(body).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Tiny deal-hunter web dashboard")
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8080)
+    args = ap.parse_args()
+    ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
