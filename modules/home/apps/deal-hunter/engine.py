@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Modular Pan-European Deal Hunter Engine (parallel platforms + rate-limit backoff + background Gemini verify)."""
+"""Modular Pan-European Deal Hunter Engine (parallel platforms + rate-limit backoff + batched background Gemini)."""
 from __future__ import annotations
 
 import argparse
@@ -63,6 +63,8 @@ HARD_JUNK_REASON_TOKENS = (
     "manual/book",
     "loose spare",
     "non-nikon-1",
+    "missing lightspeed",
+    "over threshold",
 )
 
 BOT_MARKERS = (
@@ -276,7 +278,7 @@ class SeenDB:
         self.conn.commit()
 
     def prune_hard_junk(self, profile: HuntProfile) -> int:
-        """Clear previously saved bargain rows that now fail hard title-level junk rules."""
+        """Clear previously saved bargain rows that now fail hard junk rules or tightened thresholds."""
         rows = self.conn.execute(
             """
             SELECT canonical_key, platform, title, url, last_price_eur
@@ -287,16 +289,22 @@ class SeenDB:
         pruned_keys: list[tuple[str]] = []
         for canonical_key, platform, title, url, last_price in rows:
             lid = canonical_key.split(":", 1)[1] if ":" in canonical_key else canonical_key
+            has_price = last_price is not None and float(last_price) > 0
             probe = Listing(
                 platform=platform,
                 listing_id=lid,
                 title=title or "",
-                price_eur=float(last_price or 10.0),
+                price_eur=float(last_price) if has_price else 10.0,
                 shipping_eur=0.0,
                 url=url or "",
             )
             ok, reason = profile.classify(probe)
-            if not ok and any(tok in reason.lower() for tok in HARD_JUNK_REASON_TOKENS):
+            if ok:
+                continue
+            low_reason = reason.lower()
+            if "over threshold" in low_reason and not has_price:
+                continue
+            if any(tok in low_reason for tok in HARD_JUNK_REASON_TOKENS):
                 pruned_keys.append((canonical_key,))
         if pruned_keys:
             self.conn.executemany(
@@ -1905,7 +1913,7 @@ def run_ai_worker(profile: HuntProfile, args: argparse.Namespace, secrets: dict[
     try:
         with httpx.Client(follow_redirects=True) as client:
             while True:
-                # 1. Always process brand-new / price-drop deals FIRST so alerts never wait on backfill
+                # 1. Always process brand-new / price-drop deals FIRST (with live webpage check)
                 priority_items = db.get_notify_pending_bargains(profile, limit=args.ai_batch_size)
                 if priority_items:
                     verified = verify_deals_batch_with_gemini(
@@ -1916,6 +1924,7 @@ def run_ai_worker(profile: HuntProfile, args: argparse.Namespace, secrets: dict[
                         models=models,
                         batch_size=args.ai_batch_size,
                         max_workers=3,
+                        fetch_pages=(len(priority_items) <= 25),
                         debug=args.debug,
                     )
                     verified_map = {item.canonical_key: item for item in verified}
@@ -1928,7 +1937,6 @@ def run_ai_worker(profile: HuntProfile, args: argparse.Namespace, secrets: dict[
                             if v.ai_confirmed is not False and (v.ai_score is None or v.ai_score >= args.ai_min_score):
                                 to_notify.append(v)
                         else:
-                            # Gemini failed/rate-limited; clear notify flag and still alert unverified so steals aren't missed
                             db.bump_ai_attempt(item.canonical_key, clear_notify=True)
                             to_notify.append(item)
 
@@ -1947,7 +1955,7 @@ def run_ai_worker(profile: HuntProfile, args: argparse.Namespace, secrets: dict[
                         break
                     continue
 
-                # 2. Silently backfill older unrated deals in small batches (re-checking priority queue between batches)
+                # 2. Drain backfill queue in large 100+ item batches (skip detail scraping when >15 items to avoid 429s)
                 if backfill_remaining > 0 and get_cooldown_remaining("gemini") <= 0:
                     batch_limit = min(args.ai_batch_size, backfill_remaining)
                     backfill_items = db.get_unverified_bargains(
@@ -1967,6 +1975,7 @@ def run_ai_worker(profile: HuntProfile, args: argparse.Namespace, secrets: dict[
                         models=models,
                         batch_size=args.ai_batch_size,
                         max_workers=3,
+                        fetch_pages=(len(backfill_items) <= 15),
                         debug=args.debug,
                     )
                     verified_keys = {item.canonical_key for item in verified}
@@ -2265,6 +2274,7 @@ def run_sweep(
                     models=models,
                     batch_size=args.ai_batch_size,
                     max_workers=3,
+                    fetch_pages=(len(to_verify) <= 20),
                     debug=args.debug,
                 )
             verified_keys = {item.canonical_key for item in verified}
@@ -2382,14 +2392,14 @@ def main() -> int:
     parser.add_argument(
         "--ai-max",
         type=int,
-        default=24,
-        help="Maximum listings to verify with Gemini per sweep/worker backfill (default: 24)",
+        default=200,
+        help="Maximum listings to verify with Gemini per sweep/worker backfill (default: 200)",
     )
     parser.add_argument(
         "--ai-batch-size",
         type=int,
-        default=12,
-        help="Number of listings rated together per Gemini API call (default: 12)",
+        default=100,
+        help="Number of listings rated together per Gemini API call (default: 100)",
     )
     parser.add_argument(
         "--ai-model",

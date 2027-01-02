@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Step-2 webpage inspection and batched 1-10 deal confirmation via Gemini API (zero extra deps)."""
+"""Step-2 webpage inspection and large-batch 1-10 deal confirmation via Gemini API (zero extra deps)."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -135,13 +135,13 @@ def _extract_json_payload(raw: str) -> Any:
     raise ValueError("Gemini response did not contain valid JSON")
 
 
-def _compact_ws(text: str, limit: int = 1450) -> str:
+def _compact_ws(text: str, limit: int = 1200) -> str:
     cleaned = re.sub(r"[ \t]+", " ", text)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()[:limit]
 
 
-def fetch_listing_page(client: httpx.Client, item: Listing, char_limit: int = 1450) -> tuple[str, str]:
+def fetch_listing_page(client: httpx.Client, item: Listing, char_limit: int = 1200) -> tuple[str, str]:
     """Fetch listing webpage and return (status, extracted_text).
 
     status is one of: 'ok', 'gone', 'cooldown', 'blocked', 'error'.
@@ -263,7 +263,7 @@ def fetch_listing_page(client: httpx.Client, item: Listing, char_limit: int = 14
 def _fetch_pages_parallel(
     items: list[Listing],
     max_workers: int = 3,
-    char_limit: int = 1450,
+    char_limit: int = 1200,
 ) -> list[tuple[str, str]]:
     if len(items) <= 1 or max_workers <= 1:
         with httpx.Client(follow_redirects=True) as single_client:
@@ -302,7 +302,7 @@ def _call_gemini_json(
     models: list[str],
     system_instruction: str,
     prompt: str,
-    timeout: float = 45.0,
+    timeout: float = 90.0,
     debug: bool = False,
 ) -> tuple[Any | None, str, str]:
     rem = get_cooldown_remaining("gemini")
@@ -315,6 +315,7 @@ def _call_gemini_json(
         "generationConfig": {
             "responseMimeType": "application/json",
             "temperature": 0.2,
+            "maxOutputTokens": 16384,
         },
     }
 
@@ -410,13 +411,15 @@ def verify_deals_batch_with_gemini(
     items: list[Listing],
     keys: list[str],
     models: list[str] | None = None,
-    batch_size: int = 12,
+    batch_size: int = 100,
     max_workers: int = 3,
+    fetch_pages: bool = True,
     debug: bool = False,
 ) -> list[Listing]:
-    """Fetch listing pages concurrently and verify/rate candidates in batched Gemini calls.
+    """Verify and rate candidates in large Gemini batches (100+ items per call).
 
-    Returns the subset of items that received an AI (or HTTP-gone) verdict.
+    When fetch_pages is False (used for large backfills), skips scraping detail pages
+    to avoid rate-limiting classifieds and triage everything from title/price/snippet in one call.
     """
     if not keys or not items:
         return []
@@ -428,10 +431,10 @@ def verify_deals_batch_with_gemini(
 
     system_inst = (
         "You are a ruthless EU secondhand hardware & electronics deal verifier for a Germany-based buyer/flipper. "
-        "You will be given a batch of candidate listings with their scraped webpage text. "
+        "You will be given a batch of candidate listings (often 20-120 at once). "
         "Evaluate EVERY listing independently to confirm whether it is a genuine, currently available bargain matching "
-        "the hunt profile (NOT a knockoff, repair service, accessory/box only, reserved/sold listing, pickup-only ad, "
-        "bait per-piece menu, wanted ad, missing critical parts, or unrepairable wreck). Return strict JSON only."
+        "the hunt profile (NOT a knockoff, repair service, accessory/case/dongle/grip-tape/box only, reserved/sold listing, "
+        "pickup-only ad, bait per-piece menu, wanted ad, missing critical parts, or unrepairable wreck). Return strict JSON only."
     )
 
     updated: list[Listing] = []
@@ -439,9 +442,15 @@ def verify_deals_batch_with_gemini(
 
     for start in range(0, len(items), chunk_size):
         chunk = items[start:start + chunk_size]
-        fetched = _fetch_pages_parallel(chunk, max_workers=max_workers, char_limit=1450)
-        live_entries: list[tuple[int, Listing, str, str]] = []
+        is_large = len(chunk) > 30
+        char_limit = 550 if is_large else 1200
 
+        if fetch_pages:
+            fetched = _fetch_pages_parallel(chunk, max_workers=max_workers, char_limit=char_limit)
+        else:
+            fetched = [("skipped", "") for _ in chunk]
+
+        live_entries: list[tuple[int, Listing, str, str]] = []
         for idx, (item, (page_status, page_text)) in enumerate(zip(chunk, fetched)):
             if page_status == "gone":
                 item.ai_score = 1
@@ -461,52 +470,42 @@ def verify_deals_batch_with_gemini(
         for idx, item, page_status, page_text in live_entries:
             entry_obj: dict[str, Any] = {
                 "idx": idx,
-                "platform": item.platform,
-                "location": item.location or item.country,
-                "matched_category": item.matched_category,
+                "plat": item.platform,
+                "cat": item.matched_category,
                 "title": item.title,
-                "price_eur": item.price_eur,
-                "shipping_eur": item.shipping_eur,
-                "shipping_estimated": item.shipping_estimated,
-                "total_eur": item.total_eur,
-                "raw_price": item.raw_price,
-                "snippet": item.description[:320],
-                "notes": item.notes[:4],
-                "url": item.url,
-                "page_status": page_status,
-                "page_text": page_text or "(webpage unavailable — judge from metadata only)",
+                "total": round(item.total_eur, 2),
             }
             if item.threshold_eur > 0:
-                entry_obj["threshold_eur"] = item.threshold_eur
+                entry_obj["max"] = round(item.threshold_eur, 0)
+            if item.price_eur is not None and not is_large:
+                entry_obj["price"] = item.price_eur
+                entry_obj["ship"] = item.shipping_eur
+            if item.raw_price and item.raw_price != str(item.price_eur):
+                entry_obj["raw_p"] = item.raw_price[:40]
+            if item.description:
+                entry_obj["snip"] = item.description[: (180 if is_large else 320)]
+            if item.notes:
+                entry_obj["notes"] = item.notes[:3]
+            if page_status == "ok" and page_text:
+                entry_obj["page"] = page_text
             batch_payload.append(entry_obj)
 
+        reason_len = "max 90 chars" if is_large else "max 140 chars"
         prompt = f"""HUNT PROFILE: {profile.name} — {profile.title}
-PROFILE DESCRIPTION: {profile.description}
-PROFILE RULES & FLIP ECONOMICS:
-{profile.ai_context or "Confirm authenticity, availability, condition, and total landed EUR value vs threshold."}
+RULES & FLIP ECONOMICS:
+{profile.ai_context or "Confirm authenticity, availability, condition, and total landed EUR value vs max."}
 
 RATING RUBRIC (1-10):
-- 9-10: Instant steal / huge flip margin, clearly genuine & available, easy/known fix or working steal.
+- 9-10: Instant steal / huge flip margin, clearly genuine, easy/known fix or crazy-low working price.
 - 7-8: Strong confirmed deal worth buying.
-- 5-6: Borderline / minor ambiguity or modest margin (worth a quick manual look).
-- 1-4: False positive, repair/mod service, already reserved/sold, knockoff/third-party, accessory/box only, pickup-only with no shipping, bait multi-item price, water/board-fried, or overpriced.
+- 5-6: Borderline / modest margin or needs quick manual check.
+- 1-4: False positive, repair/mod service, reserved/sold, knockoff/3rd-party, accessory/case/dongle/grip-tape/PCB/box only, missing required dongle, pickup-only, bait multi-item price, water/board-fried, or overpriced.
 
 CANDIDATE LISTINGS ({len(batch_payload)} items):
 {json.dumps(batch_payload, ensure_ascii=False)}
 
 Return ONLY valid JSON with one entry for EVERY `idx` in the input:
-{{
-  "results": [
-    {{
-      "idx": 0,
-      "confirmed": true,
-      "score": 8,
-      "verdict": "INSTANT_BUY | GOOD_DEAL | MAYBE | SKIP | FALSE_POSITIVE",
-      "reason": "One crisp sentence (max 140 chars) explaining condition, authenticity, and flip/value margin.",
-      "red_flags": ["optional short tags"]
-    }}
-  ]
-}}
+{{"results":[{{"idx":0,"confirmed":true,"score":8,"verdict":"INSTANT_BUY|GOOD_DEAL|MAYBE|SKIP|FALSE_POSITIVE","reason":"{reason_len}"}}]}}
 """
 
         parsed, used_model, err = _call_gemini_json(
@@ -515,7 +514,7 @@ Return ONLY valid JSON with one entry for EVERY `idx` in the input:
             model_list,
             system_inst,
             prompt,
-            timeout=45.0,
+            timeout=(90.0 if is_large else 45.0),
             debug=debug,
         )
         if parsed is None:
@@ -565,6 +564,7 @@ def verify_deal_with_gemini(
             models=models,
             batch_size=1,
             max_workers=1,
+            fetch_pages=True,
             debug=debug,
         )
     )
