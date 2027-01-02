@@ -93,7 +93,7 @@ COMPAT_CLAUSE_RE = re.compile(
 
 INCLUDED_EXTRA_RE = re.compile(
     r"("
-    r"\b(?:mit|inkl\.?|with|met|avec|\+)\s+(?:original\w*\s+)?"
+    r"\b(?:mit|inkl\.?|with|met|avec|\+)\s+(?:original\w*\s+|usb[\s-]*c\s+)?"
     r"(?:ovp|karton|kabel|ladekabel|h[üu]lle|silikon\w*|tasche|case|grip|schlaufe\w*|strap\w*|ladestation)\b|"
     r"\b(?:akku|aku|batterie|battery)\s+(?:defekt\w*|tot|schwach|kaputt|h[äa]lt\s+nicht)\b"
     r")",
@@ -111,7 +111,8 @@ ACCESSORY_OR_PART_RE = re.compile(
     r"\bplatine\b|\bmainboard\b|\bmotherboard\b|flexkabel|leitfolie|conductive|"
     r"\bakku\b|\bbatterie\b|\bbattery\b|stick[\s-]*modul|analog[\s-]*stick|potentiometer|"
     r"\bhall[\s-]*effect\s*(?:modul|stick|kit|sensor)|\btmr\s*(?:modul|stick|kit|sensor)|"
-    r"schrauben|screws?|rails?|schiene|leerkarton|\bkarton\b|\bovp\b|verpackung"
+    r"schrauben|screws?|rails?|schiene|"
+    r"leerkarton|karton\s+leer|ovp\s+leer|leere\s+ovp|nur\s+(?:ovp|karton|verpackung)|empty\s+box|box\s+only"
     r")",
     re.IGNORECASE,
 )

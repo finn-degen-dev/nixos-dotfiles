@@ -8,20 +8,20 @@ from common import FREE_PLATFORMS, HuntProfile, Listing, is_eu_listing
 
 
 THRESHOLDS: dict[str, float] = {
-    "Logitech G Pro X Superlight 2 (Fixer)": 52.0,
-    "Logitech G Pro X Superlight 2 (Working Steal)": 68.0,
-    "Logitech G Pro X Superlight (Fixer)": 30.0,
-    "Logitech G Pro X Superlight (Working Steal)": 44.0,
-    "Logitech G Pro Wireless (Fixer)": 20.0,
-    "Logitech G Pro Wireless (Working Steal)": 28.0,
-    "Logitech MX Master 3S (Fixer)": 32.0,
-    "Logitech MX Master 3S (Working Steal)": 48.0,
-    "Logitech MX Master 3 (Fixer)": 25.0,
-    "Logitech MX Master 3 (Working Steal)": 36.0,
-    "Razer Viper V3 Pro (Fixer)": 52.0,
-    "Razer Viper V3 Pro (Working Steal)": 68.0,
-    "Razer DeathAdder V3 Pro (Fixer)": 38.0,
-    "Razer DeathAdder V3 Pro (Working Steal)": 52.0,
+    "Logitech G Pro X Superlight 2 (Fixer)": 56.0,
+    "Logitech G Pro X Superlight 2 (Working Steal)": 72.0,
+    "Logitech G Pro X Superlight (Fixer)": 36.0,
+    "Logitech G Pro X Superlight (Working Steal)": 48.0,
+    "Logitech G Pro Wireless (Fixer)": 24.0,
+    "Logitech G Pro Wireless (Working Steal)": 32.0,
+    "Logitech MX Master 3S (Fixer)": 38.0,
+    "Logitech MX Master 3S (Working Steal)": 52.0,
+    "Logitech MX Master 3 (Fixer)": 30.0,
+    "Logitech MX Master 3 (Working Steal)": 40.0,
+    "Razer Viper V3 Pro (Fixer)": 56.0,
+    "Razer Viper V3 Pro (Working Steal)": 72.0,
+    "Razer DeathAdder V3 Pro (Fixer)": 42.0,
+    "Razer DeathAdder V3 Pro (Working Steal)": 56.0,
 }
 
 DEFAULT_SHIPPING_EUR: dict[str, float] = {
@@ -83,24 +83,30 @@ COMPAT_CLAUSE_RE = re.compile(
 
 INCLUDED_EXTRA_RE = re.compile(
     r"("
-    r"\b(?:mit|inkl\.?|with|met|avec|\+)\s+(?:original\w*\s+|neu\w*\s+|ersatz\w*\s+)?"
-    r"(?:ovp|karton|kabel|ladekabel|dongle|empf[äa]nger|receiver|skates|gleitf[üu][ßs]e|grip\s*tape|tasche|case|ladestation|dock)\b|"
+    r"\b(?:mit|inkl\.?|with|met|avec|\+)\s+(?:original\w*\s+|neu\w*\s+|ersatz\w*\s+|usb[\s-]*c\s+|tiger\s*ice\s+|corepad\s+|glass\s+)?"
+    r"(?:ovp|karton|kabel|ladekabel|dongle|empf[äa]nger|receiver|skates|gleitf[üu][ßs]e|grip\s*tape|griptape|tasche|case|ladestation|dock|bolt)\b|"
     r"\b(?:akku|aku|batterie|battery)\s+(?:defekt\w*|tot|schwach|kaputt)\b"
     r")",
     re.IGNORECASE,
 )
 
+ACCESSORY_START_RE = re.compile(
+    r"^\s*(?:original\w*\s+|neu\w*\s+|ersatz[\s-]*)?"
+    r"(?:skates|gleitf[üu][ßs]e|mausf[üu][ßs]e|mouse\s*feet|tiger\s*ice|corepad|superglide|glasskates|"
+    r"grip\s*tape|griptape|anti[\s-]*slip|aufkleber|sticker|skin|"
+    r"ladestation|charging\s*dock|powerplay|mauspad|mousepad|tasche|travel\s*case|case|etui|h[üu]lle|"
+    r"dongle|empf[äa]nger|receiver|usb[\s-]*adapter|lightspeed|bolt|unifying|hyperpolling|"
+    r"ladekabel|paracord|kabel|cable|mausrad|scrollrad|geh[äa]use|shell|oberschale|unterschale|baseplate|"
+    r"switch\w*|mikroschalter|encoder|platine|pcb|hot[\s-]*swap|akku|batterie|ersatzteil\w*|leerkarton|karton|ovp)\b",
+    re.IGNORECASE,
+)
+
 ACCESSORY_OR_PART_RE = re.compile(
     r"("
-    r"\bskates\b|gleitf[üu][ßs]e|mausf[üu][ßs]e|mouse\s*feet|tiger\s*ice|corepad|superglide|glasskates|"
-    r"grip\s*tape|griptape|anti[\s-]*slip|aufkleber|sticker|\bskin\b|"
-    r"ladestation|charging\s*dock|powerplay|mauspad|mousepad|\btasche\b|\bcase\b|\betui\b|\bh[üu]lle\b|"
-    r"\bdongle\b|empf[äa]nger|\breceiver\b|usb[\s-]*adapter|lightspeed\s*adapter|bolt\s*empf[äa]nger|unifying|hyperpolling|"
-    r"ladekabel|paracord|\bkabel\b|\bcable\b|"
-    r"ersatzteil\w*|ersatzakku|geh[äa]use|\bshell\b|oberschale|unterschale|baseplate|bodenplatte|"
-    r"ersatz[\s-]*(?:mausrad|scrollrad)|^\s*(?:mausrad|scrollrad)\b|"
-    r"\bswitch\w*\b|mikroschalter|\bencoder\b|\bplatine\b|\bpcb\b|hot[\s-]*swap|\bakku\b|\bbatterie\b|"
-    r"leerkarton|\bkarton\b|\bovp\b|verpackung"
+    r"leerkarton|karton\s+leer|ovp\s+leer|leere\s+ovp|nur\s+(?:ovp|karton|verpackung|dongle|empf[äa]nger|kabel|tasche|geh[äa]use|schale)|"
+    r"empty\s+box|box\s+only|ohne\s+maus|without\s+mouse|"
+    r"ersatzteil\w*|ersatzakku|ersatz[\s-]*(?:mausrad|scrollrad|kabel|dongle|empf[äa]nger|geh[äa]use|skates)|"
+    r"\b(?:powerplay|ladestation|charging\s*dock|travel\s*case|schutzh[üu]lle|hot[\s-]*swap\s*pcb|mikroschalter)\b"
     r")",
     re.IGNORECASE,
 )
@@ -196,7 +202,7 @@ def classify_mouse(item: Listing, *, min_price: float = 5.0) -> tuple[bool, str]
 
     subject = COMPAT_CLAUSE_RE.sub("", title).strip() or title
     cleaned_subject = INCLUDED_EXTRA_RE.sub(" ", subject)
-    if ACCESSORY_OR_PART_RE.search(cleaned_subject):
+    if ACCESSORY_START_RE.search(title) or ACCESSORY_OR_PART_RE.search(cleaned_subject):
         item.reject_reason = "accessory / skates / dongle / shell / spare part"
         return False, item.reject_reason
 
@@ -311,33 +317,33 @@ PROFILE = HuntProfile(
     free_platforms=list(FREE_PLATFORMS),
     classify=classify_mouse,
     kleinanzeigen_queries=[
-        ("G Pro X Superlight defekt", 36),
-        ("G Pro X Superlight doppelklick", 36),
-        ("G Pro X Superlight mausrad", 36),
-        ("Superlight 2 defekt", 58),
-        ("G Pro Wireless defekt", 24),
-        ("MX Master 3S defekt", 36),
-        ("MX Master 3S", 48),
-        ("MX Master 3 defekt", 28),
-        ("Viper V3 Pro defekt", 58),
-        ("Viper V3 Pro mausrad", 58),
-        ("DeathAdder V3 Pro defekt", 44),
-        ("DeathAdder V3 Pro mausrad", 44),
+        ("G Pro X Superlight", 46),
+        ("G Pro X Superlight defekt", 40),
+        ("G Pro X Superlight doppelklick", 40),
+        ("G Pro X Superlight mausrad", 40),
+        ("Superlight 2", 70),
+        ("G Pro Wireless defekt", 28),
+        ("MX Master 3S", 50),
+        ("MX Master 3S defekt", 42),
+        ("MX Master 3", 38),
+        ("MX Master 3 defekt", 32),
+        ("Viper V3 Pro", 70),
+        ("DeathAdder V3 Pro", 54),
     ],
     kleinanzeigen_min_price=5,
     willhaben_queries=[
-        "G Pro X Superlight defekt",
-        "MX Master 3S defekt",
-        "MX Master 3 defekt",
-        "Viper V3 Pro defekt",
-        "DeathAdder V3 Pro defekt",
+        "G Pro X Superlight",
+        "MX Master 3S",
+        "MX Master 3",
+        "Viper V3 Pro",
+        "DeathAdder V3 Pro",
     ],
     adevinta_queries=[
-        "G Pro X Superlight defect",
-        "MX Master 3S defect",
-        "MX Master 3 defect",
-        "Viper V3 Pro defect",
-        "DeathAdder V3 Pro defect",
+        "G Pro X Superlight",
+        "MX Master 3S",
+        "MX Master 3",
+        "Viper V3 Pro",
+        "DeathAdder V3 Pro",
     ],
     vinted_queries=[
         "G Pro X Superlight",
@@ -360,9 +366,9 @@ PROFILE = HuntProfile(
     debug_ignore_reasons={"not a target flagship mouse"},
     ai_context=(
         "Buyer repairs and flips flagship wireless mice with €1 switches, €1.50 TTC Gold encoders, or €5 GPX hot-swap PCBs + €2 PTFE skates. "
-        "GOOD DEALS: GPX Superlight v1 w/ double-click or jumping scroll ≤€28 total (flips €55–€70), GPX Superlight 2 ≤€52 total, "
-        "MX Master 3S w/ bad left click ≤€30 total (2-pin Kailh silent fix, flips €65–€75), MX Master 3 ≤€24 total, "
-        "Razer Viper V3 Pro w/ scroll jump ≤€52 total, DeathAdder V3 Pro w/ scroll jump ≤€38 total. "
+        "GOOD DEALS: GPX Superlight v1 w/ double-click or jumping scroll ≤€34 total (flips €55–€70), GPX Superlight 2 ≤€56 total, "
+        "MX Master 3S w/ bad left click ≤€36 total (2-pin Kailh silent fix, flips €65–€75), MX Master 3 ≤€28 total, "
+        "Razer Viper V3 Pro w/ scroll jump ≤€56 total, DeathAdder V3 Pro w/ scroll jump ≤€42 total. "
         "INSTANT REJECT (confirmed=false, score 1-3): repair services, loose skates/grip tape/dongle-only/cable-only/shell-only/box-only, "
         "headsets or keyboards (G Pro X Headset!), wired DeathAdder V3 or Viper V3 HyperSpeed (non-Pro), pickup-only ('Nur Abholung'), "
         "gaming mice missing their proprietary Lightspeed/HyperSpeed USB dongle (MX Master missing Bolt is OK since Bluetooth works), "

@@ -18,6 +18,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+MIN_VISIBLE_SCORE = 5
 
 
 def _read_s5_profiles() -> list[str]:
@@ -134,13 +135,49 @@ def rel_time(iso_str: str) -> str:
         return iso_str[:16]
 
 
+def dismiss_deal(db_path: Path, canonical_key: str) -> None:
+    if not db_path.is_file() or not canonical_key:
+        return
+    conn = sqlite3.connect(db_path, timeout=5.0)
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(listings)").fetchall()}
+        for col, col_type in (
+            ("ai_score", "INTEGER"),
+            ("ai_confirmed", "INTEGER"),
+            ("ai_verdict", "TEXT"),
+            ("ai_reason", "TEXT"),
+            ("ai_model", "TEXT"),
+        ):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE listings ADD COLUMN {col} {col_type}")
+        conn.execute(
+            """
+            UPDATE listings
+            SET ai_confirmed = 0, ai_score = 0, ai_verdict = 'DISMISSED', ai_reason = 'Dismissed manually'
+            WHERE canonical_key = ?
+            """,
+            (canonical_key,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def query_deals(db_path: Path, window: str, plat: str, q: str) -> tuple[list[dict], dict[str, int]]:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(listings)").fetchall()}
         has_ai = "ai_score" in cols and "ai_confirmed" in cols
-        valid_filter = "was_bargain=1 AND (ai_confirmed IS NULL OR ai_confirmed=1)" if has_ai else "was_bargain=1"
+        if has_ai:
+            valid_filter = (
+                f"was_bargain=1 AND (ai_confirmed IS NULL OR "
+                f"(ai_confirmed=1 AND (ai_score IS NULL OR ai_score>={MIN_VISIBLE_SCORE})))"
+            )
+            rejected_filter = f"was_bargain=1 AND (ai_confirmed=0 OR (ai_score IS NOT NULL AND ai_score<{MIN_VISIBLE_SCORE}))"
+        else:
+            valid_filter = "was_bargain=1"
+            rejected_filter = "0"
 
         now = datetime.now(timezone.utc)
         t24 = (now - timedelta(hours=24)).isoformat()
@@ -151,9 +188,10 @@ def query_deals(db_path: Path, window: str, plat: str, q: str) -> tuple[list[dic
             "top": conn.execute("SELECT COUNT(*) FROM listings WHERE was_bargain=1 AND ai_confirmed=1 AND ai_score>=7").fetchone()[0] if has_ai else 0,
             "live": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {valid_filter} AND last_seen>=?", (t24,)).fetchone()[0],
             "all": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {valid_filter}").fetchone()[0],
+            "rejected": conn.execute(f"SELECT COUNT(*) FROM listings WHERE {rejected_filter}").fetchone()[0] if has_ai else 0,
         }
 
-        where = [valid_filter]
+        where = [rejected_filter] if (window == "rejected" and has_ai) else [valid_filter]
         params: list[str] = []
         if window == "24h":
             where.append("first_seen >= ?")
@@ -196,9 +234,11 @@ a{color:#7da6ff;text-decoration:none} a:hover{text-decoration:underline}
 .pill{padding:4px 10px;border-radius:6px;background:#18191e;border:1px solid #27282f;color:#c8cacf}
 .pill.on{background:#4c50bc;border-color:#5b5fce;color:#fff;font-weight:600}
 .pill.pending{opacity:0.65}
-form{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+form.filter{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
 input,select,button{background:#131418;color:#e6e6ea;border:1px solid #27282f;border-radius:6px;padding:5px 8px;font:inherit}
 button{background:#4c50bc;border-color:#4c50bc;color:#fff;cursor:pointer}
+button.x{background:transparent;border-color:#27282f;color:#8c8f9a;padding:2px 6px;font-size:11px}
+button.x:hover{border-color:#e05555;color:#ea6969}
 .meta{color:#8c8f9a;font-size:12px}
 .reason{color:#b5b7c0;font-size:11px;margin-top:3px}
 table{width:100%;border-collapse:collapse;background:#131418;border:1px solid #27282f}
@@ -217,7 +257,9 @@ pre{background:#131418;border:1px solid #27282f;padding:12px;overflow:auto;white
 """
 
 
-def render_ai_badge(score: int | None) -> str:
+def render_ai_badge(score: int | None, verdict: str = "") -> str:
+    if verdict == "DISMISSED":
+        return "<span class='ai ai-low'>✕</span>"
     if score is None:
         return "<span class=meta>—</span>"
     cls = "ai-hi" if score >= 8 else ("ai-mid" if score >= 6 else "ai-low")
@@ -227,6 +269,31 @@ def render_ai_badge(score: int | None) -> str:
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: object) -> None:
         return  # Keep stdout/disk completely quiet
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path != "/dismiss":
+            self.send_error(404)
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(min(length, 4096)).decode("utf-8", errors="ignore")
+        form = parse_qs(raw)
+        prof = form.get("p", [""])[0]
+        key = form.get("key", [""])[0]
+        back = form.get("back", ["/"])[0]
+        if not back.startswith("/"):
+            back = "/"
+
+        dbs = discover_dbs()
+        if prof in dbs and key:
+            try:
+                dismiss_deal(dbs[prof], key)
+            except Exception:
+                pass
+
+        self.send_response(303)
+        self.send_header("Location", back)
+        self.end_headers()
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -247,6 +314,8 @@ class Handler(BaseHTTPRequestHandler):
             base = {"p": prof, "w": window, "plat": plat, "q": q}
             base.update(kw)
             return "/?" + urlencode({k: v for k, v in base.items() if v})
+
+        cur_back = link()
 
         body: list[str] = [f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Deal Hunter</title><style>{CSS}</style>"]
 
@@ -280,6 +349,7 @@ class Handler(BaseHTTPRequestHandler):
                 ("top", f"AI 7+ ({counts['top']})"),
                 ("live", f"Active 24h ({counts['live']})"),
                 ("all", f"All Deals ({counts['all']})"),
+                ("rejected", f"Hidden ({counts['rejected']})"),
                 ("report", "Latest Report"),
             ]
             win_tabs = "".join(
@@ -299,7 +369,7 @@ class Handler(BaseHTTPRequestHandler):
                     for p in plats
                 )
                 body.append(
-                    f"<form method=get>"
+                    f"<form class=filter method=get>"
                     f"<input type=hidden name=p value='{html.escape(prof)}'>"
                     f"<input type=hidden name=w value='{html.escape(window)}'>"
                     f"<select name=plat>{opts}</select>"
@@ -310,7 +380,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not rows:
                     body.append("<p class=meta>No deals match this filter.</p>")
                 else:
-                    body.append("<table><tr><th>Price</th><th>AI</th><th>Deal</th><th>Platform</th><th class=hide-m>Category</th><th>First / Seen</th></tr>")
+                    show_dismiss = window != "rejected"
+                    act_th = "<th></th>" if show_dismiss else ""
+                    body.append(f"<table><tr><th>Price</th><th>AI</th><th>Deal</th><th>Platform</th><th class=hide-m>Category</th><th>First / Seen</th>{act_th}</tr>")
                     for r in rows:
                         price = r.get("last_price_eur") or 0.0
                         low = r.get("lowest_price_eur") or price
@@ -319,14 +391,25 @@ class Handler(BaseHTTPRequestHandler):
                             p_html += f"<div class=drop>min €{low:.0f}</div>"
                         ai_reason = r.get("ai_reason") or ""
                         reason_html = f"<div class=reason>{html.escape(ai_reason)}</div>" if ai_reason else ""
+                        act_td = ""
+                        if show_dismiss:
+                            act_td = (
+                                "<td><form method=post action=/dismiss style='margin:0'>"
+                                f"<input type=hidden name=p value='{html.escape(prof)}'>"
+                                f"<input type=hidden name=key value='{html.escape(r['canonical_key'])}'>"
+                                f"<input type=hidden name=back value='{html.escape(cur_back)}'>"
+                                "<button class=x type=submit title='Hide this listing'>✕</button>"
+                                "</form></td>"
+                            )
                         body.append(
                             "<tr>"
                             f"<td class=p>{p_html}</td>"
-                            f"<td>{render_ai_badge(r.get('ai_score'))}</td>"
+                            f"<td>{render_ai_badge(r.get('ai_score'), str(r.get('ai_verdict') or ''))}</td>"
                             f"<td><a href='{html.escape(r['url'])}' target=_blank rel=noopener>{html.escape(r['title'])}</a>{reason_html}</td>"
                             f"<td><span class=tag>{html.escape(r['platform'])}</span></td>"
                             f"<td class=hide-m>{html.escape(r.get('matched_category') or '')}</td>"
                             f"<td class=meta>{rel_time(r['first_seen'])}<br>seen {rel_time(r['last_seen'])}</td>"
+                            f"{act_td}"
                             "</tr>"
                         )
                     body.append("</table>")

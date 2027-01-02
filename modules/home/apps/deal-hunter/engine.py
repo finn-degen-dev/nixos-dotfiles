@@ -38,6 +38,25 @@ from common import (  # noqa: E402
 from profiles import discover_profiles, load_profile  # noqa: E402
 
 
+HARD_JUNK_REASON_TOKENS = (
+    "wanted",
+    "reserved",
+    "pickup only",
+    "repair / mod",
+    "non-gaming appliance",
+    "third-party",
+    "accessory",
+    "wrong model",
+    "liquid damage",
+    "multi-option",
+    "empty box",
+    "standalone",
+    "manual/book",
+    "loose spare",
+    "non-nikon-1",
+)
+
+
 # ---------------------------------------------------------------------------
 # Secrets & Config Loader
 # ---------------------------------------------------------------------------
@@ -175,6 +194,37 @@ class SeenDB:
                 self.conn.execute(f"ALTER TABLE listings ADD COLUMN {col} {col_type}")
         self.conn.commit()
 
+    def prune_hard_junk(self, profile: HuntProfile) -> int:
+        """Clear previously saved bargain rows that now fail hard title-level junk rules."""
+        rows = self.conn.execute(
+            """
+            SELECT canonical_key, platform, title, url, last_price_eur
+            FROM listings
+            WHERE was_bargain = 1 AND (ai_confirmed IS NULL OR ai_confirmed = 1)
+            """
+        ).fetchall()
+        pruned_keys: list[tuple[str]] = []
+        for canonical_key, platform, title, url, last_price in rows:
+            lid = canonical_key.split(":", 1)[1] if ":" in canonical_key else canonical_key
+            probe = Listing(
+                platform=platform,
+                listing_id=lid,
+                title=title or "",
+                price_eur=float(last_price or 10.0),
+                shipping_eur=0.0,
+                url=url or "",
+            )
+            ok, reason = profile.classify(probe)
+            if not ok and any(tok in reason.lower() for tok in HARD_JUNK_REASON_TOKENS):
+                pruned_keys.append((canonical_key,))
+        if pruned_keys:
+            self.conn.executemany(
+                "UPDATE listings SET was_bargain = 0 WHERE canonical_key = ?",
+                pruned_keys,
+            )
+            self.conn.commit()
+        return len(pruned_keys)
+
     def record_and_check_new(self, item: Listing, is_bargain: bool) -> tuple[bool, float]:
         now = datetime.now(timezone.utc).isoformat()
         row = self.conn.execute(
@@ -228,7 +278,7 @@ class SeenDB:
             UPDATE listings
             SET last_seen = ?, last_price_eur = ?, lowest_price_eur = ?,
                 matched_category = COALESCE(NULLIF(?, ''), matched_category),
-                was_bargain = MAX(was_bargain, ?)
+                was_bargain = ?
             WHERE canonical_key = ?
             """,
             (
@@ -242,7 +292,8 @@ class SeenDB:
         )
         self.conn.commit()
 
-        should_alert = is_bargain and (not prev_was_bargain or drop >= self.min_drop_eur)
+        already_dismissed = ai_confirmed == 0 and drop < self.min_drop_eur
+        should_alert = is_bargain and not already_dismissed and (not prev_was_bargain or drop >= self.min_drop_eur)
         return (should_alert, drop)
 
     def get_unverified_bargains(
@@ -1570,6 +1621,8 @@ def run_sweep(
     db: SeenDB,
     report_path: Path,
 ) -> None:
+    db.prune_hard_junk(profile)
+
     statuses: list[PlatformStatus] = []
     display_bargains: list[Listing] = []
     notify_bargains: list[Listing] = []
