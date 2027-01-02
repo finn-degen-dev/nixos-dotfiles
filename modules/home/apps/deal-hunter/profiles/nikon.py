@@ -9,6 +9,8 @@ from common import ALL_PLATFORMS, FREE_PLATFORMS, HuntProfile, Listing, is_eu_li
 
 THRESHOLDS: dict[str, float] = {
     # Lenses & adapters
+    "1 Nikkor VR 70-300mm": 350.0,
+    "1 Nikkor VR 70-300mm (Broken / Parts)": 180.0,
     "1 Nikkor 32mm f/1.2": 325.0,
     "1 Nikkor 6.7-13mm / 10-100mm": 135.0,
     "1 Nikkor 18.5mm f/1.8": 125.0,
@@ -160,7 +162,7 @@ CAMERA_OR_LENS_NOUN_RE = re.compile(
     r"\b("
     r"kamera|systemkamera|digitalkamera|fotokamera|camera|systeemcamera|fotocamera|"
     r"gehäuse|body|objektiv\w*|objectief|objectif|obiettivo|lens|lenzen|"
-    r"10\s*[-–]\s*30|30\s*[-–]\s*110|11\s*[-–]\s*27[.,]5|18[.,]5|6[.,]7\s*[-–]\s*13|10\s*[-–]\s*100|32\s*mm"
+    r"10\s*[-–]\s*30|30\s*[-–]\s*110|11\s*[-–]\s*27[.,]5|18[.,]5|6[.,]7\s*[-–]\s*13|10\s*[-–]\s*100|70\s*[-–]\s*300(?:c|cx)?|32\s*mm"
     r")\b",
     re.IGNORECASE,
 )
@@ -296,6 +298,7 @@ def classify_nikon(item: Listing, *, min_price: float = 5.0) -> tuple[bool, str]
         re.search(r"(\+|\bmit\b|\bund\b|\bwith\b|\bkamera\b|\bcamera\b|\bgehäuse\b|\bbody\b|\bkit\b|\bset\b)", subject_low)
     )
 
+    has_70_300 = bool(re.search(r"\b70\s*[-–]\s*300(?:c|cx|\s*mm)?\b", low))
     has_32 = bool(re.search(r"\b32(?:\s*mm)\b", low) and re.search(r"(1[.,]2|nikkor|nikon\s*1)", low))
     has_6_7_13 = bool(re.search(r"\b6[.,]7\s*[-–]\s*13(?:\s*mm)?\b", low))
     has_10_100 = bool(re.search(r"\b10\s*[-–]\s*100(?:\s*mm)?\b", low))
@@ -326,7 +329,7 @@ def classify_nikon(item: Listing, *, min_price: float = 5.0) -> tuple[bool, str]
 
     explicit_no_lens = bool(re.search(r"\b(ohne|zonder|without|sans|senza)\s+(objektiv\w*|lens|objectief|objectif|obiettivo)\b", low))
     has_valuable_lens = (
-        has_32 or has_6_7_13 or has_10_100 or has_18_5 or has_10_prime
+        has_70_300 or has_32 or has_6_7_13 or has_10_100 or has_18_5 or has_10_prime
         or has_30_110 or has_pd_zoom or has_ft1
     )
     has_any_lens = has_valuable_lens or has_11_27_5 or has_10_30 or (
@@ -337,6 +340,11 @@ def classify_nikon(item: Listing, *, min_price: float = 5.0) -> tuple[bool, str]
     is_mystery_broken_body = is_broken and has_any_body and not is_lens_defect and not is_easy_body_fix
 
     matched: list[tuple[str, float]] = []
+    if has_70_300:
+        if is_broken or is_lens_defect:
+            matched.append(("1 Nikkor VR 70-300mm (Broken / Parts)", THRESHOLDS["1 Nikkor VR 70-300mm (Broken / Parts)"]))
+        else:
+            matched.append(("1 Nikkor VR 70-300mm", THRESHOLDS["1 Nikkor VR 70-300mm"]))
     if has_32:
         matched.append(("1 Nikkor 32mm f/1.2", THRESHOLDS["1 Nikkor 32mm f/1.2"]))
     if has_6_7_13 or has_10_100:
@@ -439,7 +447,7 @@ def classify_nikon(item: Listing, *, min_price: float = 5.0) -> tuple[bool, str]
     if is_lens_defect:
         item.notes.append("⚙️ COG-FIX LIKELY!")
         item.is_fixer_pick = True
-    elif is_broken and (has_any_body or has_manual_10_30 or has_30_110 or has_10_100):
+    elif is_broken and (has_any_body or has_manual_10_30 or has_30_110 or has_10_100 or has_70_300):
         item.notes.append("⚙️ fixer/broken (check if lens cog!)")
         item.is_fixer_pick = True
     elif is_easy_body_fix and has_any_body:
@@ -528,7 +536,7 @@ PROFILE = HuntProfile(
             "Nikkor 11-27",
             "Nikon Systemkamera defekt",
         )
-    ],
+    ] + [("Nikkor 70-300", 360)],
     kleinanzeigen_min_price=0,
     willhaben_queries=[
         "Nikon 1",
@@ -541,6 +549,7 @@ PROFILE = HuntProfile(
         "1 Nikkor",
         "Nikon FT1",
         "Nikkor 30-110",
+        "Nikkor 70-300",
         "Nikon 10-30",
     ],
     adevinta_queries=[
@@ -553,6 +562,7 @@ PROFILE = HuntProfile(
         "1 Nikkor",
         "Nikon FT1",
         "Nikkor 30-110",
+        "Nikkor 70-300",
         "Nikon 10-30",
     ],
     vinted_queries=["Nikon 1", "Nikon J1", "Nikon J2", "Nikon J3", "Nikon S1", "1 Nikkor"],
@@ -579,8 +589,8 @@ PROFILE = HuntProfile(
     ai_context=(
         "Buyer hunts Nikon 1 CX-mount cameras, 1 Nikkor lenses, FT1 adapters, and cheap 'broken' kits across EU. "
         "HIGH VALUE: Kits with 'black screen / dark photo / aperture error / Objektiv defekt' are almost always the €1 plastic "
-        "aperture cog defect inside the 10-30mm lens (easy fix!). Rare primes (32mm f/1.2, 18.5mm f/1.8, 10mm f/2.8, 6.7-13mm, "
-        "30-110mm, PD-Zoom, FT1) and V2/V3/J5/AW1 bodies are especially valuable. "
+        "aperture cog defect inside the 10-30mm lens (easy fix!). Rare primes and zooms (70-300mm, 32mm f/1.2, 18.5mm f/1.8, "
+        "10mm f/2.8, 6.7-13mm, 30-110mm, PD-Zoom, FT1) and V2/V3/J5/AW1 bodies are especially valuable. "
         "INSTANT REJECT (confirmed=false, score 1-3): standalone bags/chargers/batteries/straps/caps/manuals/empty boxes, "
         "wrong mounts (F-mount DSLR / Z-mount / Coolpix), dead water-damaged bodies, wanted ads, or reserved/sold listings."
     ),
