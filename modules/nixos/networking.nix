@@ -70,4 +70,8 @@ in
     wireguard-tools
     proton-vpn
   ];
+
+  networking.hosts = {
+    "192.168.178.162" = [ "deals.lan" "s5.lan" "deals.fritz.box" ];
+  };
 }
