@@ -363,36 +363,78 @@ def scrape_kleinanzeigen_html(
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
     out: list[Listing] = []
-    for art in soup.select("article.aditem"):
-        ad_id = art.get("data-adid", "")
-        a = art.select_one("a.ellipsis")
-        if not a:
+    for art in soup.select("article[data-adid], article.aditem"):
+        ad_id = str(art.get("data-adid") or "").strip()
+
+        ld: dict[str, Any] = {}
+        ld_el = art.select_one('script[type="application/ld+json"]')
+        if ld_el and ld_el.string:
+            try:
+                parsed_ld = json.loads(ld_el.string)
+                if isinstance(parsed_ld, dict):
+                    ld = parsed_ld
+            except json.JSONDecodeError:
+                pass
+
+        link_el = art.select_one('h3 a[href*="/s-anzeige/"], a.ellipsis, a[href*="/s-anzeige/"]')
+        raw_href = str(art.get("data-href") or (link_el.get("href", "") if link_el else "")).strip()
+        if not raw_href:
             continue
-        title = a.get_text(" ", strip=True)
-        href = urljoin("https://www.kleinanzeigen.de", a.get("href", ""))
-        price_el = art.select_one(".aditem-main--middle--price-shipping--price")
+        href = urljoin("https://www.kleinanzeigen.de", raw_href)
+
+        title_raw = str(ld.get("title") or (link_el.get_text(" ", strip=True) if link_el else "")).strip()
+        title = re.sub(r"\s+", " ", title_raw)
+        if not title:
+            continue
+
+        price_el = art.select_one(".aditem-main--middle--price-shipping--price, p.text-title3")
         raw_p = price_el.get_text(" ", strip=True) if price_el else ""
+        if not raw_p:
+            for p_tag in art.select("p"):
+                txt = p_tag.get_text(" ", strip=True)
+                if "€" in txt or re.match(r"^(vb|zu verschenken|gratis)\b", txt, re.I):
+                    raw_p = txt
+                    break
         price_val, cur = parse_price(raw_p)
-        desc_el = art.select_one(".aditem-main--middle--description")
-        loc_el = art.select_one(".aditem-main--top--left")
+
+        desc_raw = str(ld.get("description") or "").strip()
+        if not desc_raw:
+            desc_el = art.select_one(".aditem-main--middle--description, p.text-onSurfaceSubdued")
+            desc_raw = desc_el.get_text(" ", strip=True) if desc_el else ""
+        desc = re.sub(r"\s+", " ", desc_raw)
+
+        loc = "DE"
+        loc_svg = art.select_one('svg[data-title="locationOutline"]')
+        if loc_svg and loc_svg.parent:
+            loc = loc_svg.parent.get_text(" ", strip=True) or "DE"
+        else:
+            loc_el = art.select_one(".aditem-main--top--left")
+            if loc_el:
+                loc = loc_el.get_text(" ", strip=True) or "DE"
+
+        posted = ""
+        cal_svg = art.select_one('svg[data-title="calendarOutline"]')
+        if cal_svg and cal_svg.parent:
+            posted = cal_svg.parent.get_text(" ", strip=True)
+
         out.append(
             Listing(
                 platform="kleinanzeigen",
-                listing_id=str(ad_id),
+                listing_id=ad_id,
                 title=title,
                 price_eur=price_val,
                 shipping_eur=None,
                 url=href,
-                location=loc_el.get_text(" ", strip=True) if loc_el else "DE",
+                location=loc,
                 country="DE",
-                description=desc_el.get_text(" ", strip=True) if desc_el else "",
+                description=desc,
                 currency=cur,
                 raw_price=raw_p,
+                posted_at=posted,
                 is_make_offer=("vb" in raw_p.lower() and price_val is None),
             )
         )
     return out
-
 
 def fetch_kleinanzeigen(
     client: httpx.Client,
