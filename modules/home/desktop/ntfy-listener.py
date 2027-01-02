@@ -29,8 +29,6 @@ JSONL_PATH = NTFY_DATA_DIR / "notifications.jsonl"
 MD_PATH = NTFY_DATA_DIR / "notifications.md"
 NIKON_MD_PATH = XDG_DATA / "nikon-deals" / "notifications.md"
 PARTS_MD_PATH = XDG_DATA / "parts-deals" / "notifications.md"
-CONTROLLERS_MD_PATH = XDG_DATA / "controller-deals" / "notifications.md"
-MICE_MD_PATH = XDG_DATA / "mouse-deals" / "notifications.md"
 YT_MD_PATH = XDG_DATA / "yt-radar" / "notifications.md"
 
 STATE_DIR = XDG_STATE / "ntfy"
@@ -118,18 +116,6 @@ def is_parts_msg(msg: dict[str, Any]) -> bool:
     return "parts/laptop" in blob or "parts deals" in blob or ("computer" in tags and "moneybag" in tags)
 
 
-def is_controllers_msg(msg: dict[str, Any]) -> bool:
-    tags = [str(t).lower() for t in (msg.get("tags") or [])]
-    blob = f"{msg.get('title', '')} {msg.get('message', '')}".lower()
-    return "controller deals" in blob or ("video_game" in tags and "moneybag" in tags)
-
-
-def is_mice_msg(msg: dict[str, Any]) -> bool:
-    tags = [str(t).lower() for t in (msg.get("tags") or [])]
-    blob = f"{msg.get('title', '')} {msg.get('message', '')}".lower()
-    return "mouse deals" in blob or ("computer_mouse" in tags and "moneybag" in tags)
-
-
 def is_yt_radar_msg(msg: dict[str, Any]) -> bool:
     blob = f"{msg.get('title', '')} {msg.get('message', '')}".lower()
     return "yt radar" in blob or "youtube radar" in blob
@@ -197,10 +183,6 @@ def save_notification(msg: dict[str, Any]) -> dict[str, Any]:
         append_markdown(NIKON_MD_PATH, "Nikon 1 Deals — Saved Notifications", md_entry)
     if is_parts_msg(record):
         append_markdown(PARTS_MD_PATH, "Parts & Laptop Steals — Saved Notifications", md_entry)
-    if is_controllers_msg(record):
-        append_markdown(CONTROLLERS_MD_PATH, "Controller Deals — Saved Notifications", md_entry)
-    if is_mice_msg(record):
-        append_markdown(MICE_MD_PATH, "Mouse Deals — Saved Notifications", md_entry)
     if is_yt_radar_msg(record):
         append_markdown(YT_MD_PATH, "DACH YouTube Radar — Saved Notifications", md_entry)
 
@@ -212,10 +194,6 @@ def pick_icon(record: dict[str, Any]) -> str:
     title_low = record.get("title", "").lower()
     if is_nikon_msg(record) or "camera" in tags:
         return "camera-photo"
-    if is_controllers_msg(record) or "video_game" in tags:
-        return "input-gaming"
-    if is_mice_msg(record) or "computer_mouse" in tags:
-        return "input-mouse"
     if is_parts_msg(record) or "computer" in tags:
         return "computer"
     if is_yt_radar_msg(record) or "tv" in tags:
@@ -340,10 +318,6 @@ def run_history(args: argparse.Namespace) -> int:
             continue
         if args.parts and not is_parts_msg(rec):
             continue
-        if args.controllers and not is_controllers_msg(rec):
-            continue
-        if args.mice and not is_mice_msg(rec):
-            continue
         if args.yt and not is_yt_radar_msg(rec):
             continue
         if args.grep:
@@ -383,8 +357,6 @@ def main() -> int:
     parser.add_argument("-n", "--limit", type=int, default=15, help="Number of recent notifications to show (0 = all)")
     parser.add_argument("--nikon", action="store_true", help="Filter for Nikon 1 deal notifications")
     parser.add_argument("--parts", action="store_true", help="Filter for Parts & Laptop deal notifications")
-    parser.add_argument("--controllers", action="store_true", help="Filter for Controller deal notifications")
-    parser.add_argument("--mice", action="store_true", help="Filter for Mouse deal notifications")
     parser.add_argument("--yt", action="store_true", help="Filter for DACH YouTube Radar notifications")
     parser.add_argument("--grep", default="", help="Case-insensitive text filter for --history")
     parser.add_argument("--json", action="store_true", help="Output JSON array in --history mode")

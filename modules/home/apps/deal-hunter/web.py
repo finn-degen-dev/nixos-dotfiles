@@ -56,10 +56,13 @@ def discover_dbs() -> dict[str, Path]:
     dbs: dict[str, Path] = {}
     name_to_dir, dir_to_name = _load_profile_dir_maps()
 
-    # Always expose active S5 profiles in order, even before their first sweep creates seen.db
-    for name in _read_s5_profiles():
-        subdir = name_to_dir.get(name, f"{name}-deals")
-        dbs[name] = XDG_DATA / subdir / "seen.db"
+    # Follow s5-runner.sh PROFILES strictly so removed profiles stop appearing even if old DBs remain on disk
+    s5_profiles = _read_s5_profiles()
+    if s5_profiles:
+        for name in s5_profiles:
+            subdir = name_to_dir.get(name, f"{name}-deals")
+            dbs[name] = XDG_DATA / subdir / "seen.db"
+        return dbs
 
     if XDG_DATA.is_dir():
         for d in sorted(XDG_DATA.iterdir()):

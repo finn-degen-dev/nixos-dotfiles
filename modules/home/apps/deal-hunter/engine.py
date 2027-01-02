@@ -2325,7 +2325,7 @@ def main() -> int:
     parser.add_argument(
         "profile",
         nargs="?",
-        help="Hunt profile name (e.g. nikon, parts, controllers, mice, sd_card). Omit with --list to show installed profiles.",
+        help="Hunt profile name (e.g. nikon, parts, sd_card). Omit with --list to show installed profiles.",
     )
     parser.add_argument(
         "--list",

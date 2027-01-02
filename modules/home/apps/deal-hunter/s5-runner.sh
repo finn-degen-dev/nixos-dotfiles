@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Executed automatically by the Galaxy S5 after `git pull`.
-# Runs up to 2 stalest profiles per tick (parallelized across platforms inside engine.py)
+# Sweeps both nikon and parts per tick (parallelized across platforms inside engine.py)
 # with a per-profile minimum interval and automatic rate-limit cooldowns in rate_limits.json.
 set -u
 
@@ -36,10 +36,10 @@ if [ -f "$WEB" ]; then
   fi
 fi
 
-PROFILES=(nikon parts controllers mice)
-DATA_DIRS=(nikon-deals parts-deals controller-deals mouse-deals)
-MIN_GAP_SEC=360          # Don't re-sweep the same profile within 6 min
-MAX_PER_TICK=2           # 2 profiles per ~5m tick => ~10-12m refresh for every profile
+PROFILES=(nikon parts)
+DATA_DIRS=(nikon-deals parts-deals)
+MIN_GAP_SEC=240          # Don't re-sweep the same profile within 4 min
+MAX_PER_TICK=2           # Refresh both nikon and parts on each ~5m tick
 INTER_PROFILE_SLEEP=8    # Gentle breather between profiles
 
 NOW_TS="$(date +%s)"
