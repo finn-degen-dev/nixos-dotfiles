@@ -282,6 +282,14 @@ def query_deals(db_path: Path, window: str, plat: str, q: str) -> tuple[list[dic
 
         sql = f"SELECT * FROM listings WHERE {' AND '.join(where)} ORDER BY {order} LIMIT 250"
         rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        for r in rows:
+            if has_ai and r.get("ai_score") is None and r.get("ai_confirmed") != 0:
+                notify_pending = bool(r.get("ai_notify")) if has_notify else False
+                attempts = int(r.get("ai_attempts") or 0) if has_attempts else 0
+                recent = str(r.get("first_seen") or "") >= t72
+                r["_is_queued"] = notify_pending or (recent and attempts < 3)
+            else:
+                r["_is_queued"] = False
         return rows, counts
     finally:
         conn.close()
@@ -320,11 +328,11 @@ pre{background:#131418;border:1px solid #27282f;padding:12px;overflow:auto;white
 """
 
 
-def render_ai_badge(score: int | None, verdict: str = "", ai_enabled: bool = False) -> str:
+def render_ai_badge(score: int | None, verdict: str = "", ai_enabled: bool = False, is_queued: bool = False) -> str:
     if verdict == "DISMISSED":
         return "<span class='ai ai-low'>hidden</span>"
     if score is None:
-        return "<span class='ai ai-wait'>queued</span>" if ai_enabled else "<span class=meta>-</span>"
+        return "<span class='ai ai-wait'>queued</span>" if (ai_enabled and is_queued) else "<span class=meta>-</span>"
     cls = "ai-hi" if score >= 8 else ("ai-mid" if score >= 6 else "ai-low")
     return f"<span class='ai {cls}'>{score}/10</span>"
 
@@ -497,7 +505,7 @@ class Handler(BaseHTTPRequestHandler):
                         body.append(
                             "<tr>"
                             f"<td class=p>{p_html}</td>"
-                            f"<td>{render_ai_badge(r.get('ai_score'), str(r.get('ai_verdict') or ''), ai_enabled)}</td>"
+                            f"<td>{render_ai_badge(r.get('ai_score'), str(r.get('ai_verdict') or ''), ai_enabled, bool(r.get('_is_queued')))}</td>"
                             f"<td><a href='{html.escape(r['url'])}' target=_blank rel=noopener>{html.escape(r['title'])}</a>{reason_html}</td>"
                             f"<td><span class=tag>{html.escape(r['platform'])}</span></td>"
                             f"<td class=hide-m>{html.escape(r.get('matched_category') or '')}</td>"

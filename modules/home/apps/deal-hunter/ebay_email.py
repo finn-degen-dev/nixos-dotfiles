@@ -80,6 +80,10 @@ AS_CARD_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+SELLER_LINK_TEXT_RE = re.compile(
+    r"\(\d[\d,.\s]*\)\s*\d+(?:[.,]\d+)?%\s*$"
+)
+
 REDIRECT_PARAM_KEYS = ("mpre", "url", "u", "target", "redirect", "dest", "destination", "href")
 
 PRICE_TOKEN_RE = re.compile(
@@ -120,13 +124,24 @@ FREE_SHIP_RE = re.compile(
 )
 
 SKIP_LINK_TEXT_RE = re.compile(
-    r"^\s*(?:unsubscribe|abmelden|manage\s+alerts?|edit\s+search|view\s+(?:all|search|in\s+browser)|"
-    r"view\s*/\s*edit|click\s+here|change\s+time\s+zone|search|"
+    r"^\s*(?:unsubscribe|abmelden|manage\s+alerts?|edit\s+search|view\s+(?:all|search|in\s+browser|item)|"
+    r"view\s*/\s*edit|click\s+here|change\s+time\s+zone|search|see\s+details|"
+    r"best\s+offer|or\s+best\s+offer|make\s+offer|buy\s*it\s*now|watch\s+item|add\s+to\s+watch\s*list|"
     r"settings|privacy|terms|help|support|contact|log\s*in|sign\s*in|automated\s*searches?)\s*$",
     re.IGNORECASE,
 )
 
 PLAIN_URL_RE = re.compile(r"https?://[^\s<>\"')]+")
+
+
+def _is_non_listing_text(text: str) -> bool:
+    if not text or len(text) < 10:
+        return True
+    if SKIP_LINK_TEXT_RE.match(text):
+        return True
+    if SELLER_LINK_TEXT_RE.search(text):
+        return True
+    return False
 
 
 def _read_secret_file(path_str: str) -> str:
@@ -264,7 +279,7 @@ def _has_multiple_listings(node: Any) -> bool:
         if "/g/?" not in href and "/itm/" not in href:
             continue
         txt = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
-        if len(txt) < 12 or SKIP_LINK_TEXT_RE.match(txt):
+        if _is_non_listing_text(txt):
             continue
         tok = _extract_as_token_id(href)
         if tok:
@@ -398,7 +413,7 @@ def _extract_listings_from_html(html_body: str) -> dict[str, Listing]:
             img = a_tag.find("img", alt=True)
             if img:
                 title = re.sub(r"\s+", " ", str(img.get("alt") or "").strip())
-        if not title or len(title) < 10 or SKIP_LINK_TEXT_RE.match(title):
+        if _is_non_listing_text(title):
             continue
 
         if is_as and AS_GO_URL_RE.match(html.unescape(href)):
@@ -456,7 +471,7 @@ def _extract_listings_from_text(text_body: str) -> dict[str, Listing]:
             title = ""
             for cand_line in reversed(lines[max(0, idx - 3):idx + 1]):
                 stripped = PLAIN_URL_RE.sub("", cand_line).strip(" -*•|")
-                if len(stripped) >= 6 and not PRICE_TOKEN_RE.fullmatch(stripped):
+                if not _is_non_listing_text(stripped) and not PRICE_TOKEN_RE.fullmatch(stripped):
                     title = stripped
                     break
             if not title:
